@@ -22,6 +22,5 @@ dependencies:
   - pip:
       - rotary-embedding-torch==0.8.9
       - modisco-lite
-      - tangermeme>=1.6.0
       - wandb
       # - mamba-ssm (we will install this separately)

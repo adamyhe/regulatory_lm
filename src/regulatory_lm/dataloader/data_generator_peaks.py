@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import mmap
@@ -10,21 +11,55 @@ import pyfaidx
 import torch
 from torch.utils.data import Dataset
 
-try:
-    from tangermeme.io import extract_loci
-    from tangermeme.utils import PackedSequence
-except ImportError as exc:
-    raise ImportError(
-        "tangermeme>=1.6.0 (with PackedSequence support) is required for "
-        "fast packed sequence loading. Install with `pip install 'tangermeme>=1.6.0'`."
-    ) from exc
+
+# 4-bit soft-mask-aware nibble encoding (2 bases per uint8 byte):
+#   bits [2:0] -> base code: 0=A, 1=C, 2=G, 3=T, 4=N/other
+#   bit  [3]   -> soft-mask repeat flag: 0=uppercase, 1=lowercase
+# Even positions occupy the high nibble (byte >> 4); odd positions occupy the low nibble (byte & 0x0F).
+def _build_ascii_to_nibble_lut():
+    lut = np.full(256, 4, dtype=np.uint8)  # default: unknown (4), non-repeat (0)
+    # Mark all lowercase ASCII letters as repeat (bit 3 = 1) with unknown base (4) -> 12
+    lut[ord("a") : ord("z") + 1] = 12
+    for ch, code in (("A", 0), ("C", 1), ("G", 2), ("T", 3)):
+        lut[ord(ch)] = code
+        lut[ord(ch.lower())] = code | 8
+    return lut
 
 
-_ALPHABET = ("A", "C", "G", "T")
-# Map all standard IUPAC ambiguity codes to unknown token index 4 in PackedSequence.to_codes()
-_IGNORE_IUPAC = ["N", "R", "Y", "S", "W", "K", "M", "B", "D", "H", "V"]
-# Complement lookup table for codes: A(0)<->T(3), C(1)<->G(2), N(4)->N(4)
-_RC_LUT = torch.tensor([3, 2, 1, 0, 4], dtype=torch.long)
+_ASCII_TO_NIBBLE = _build_ascii_to_nibble_lut()
+
+# 16-entry nibble reverse-complement LUT: complements base (A<->T, C<->G, N->N)
+# while preserving the soft-mask repeat bit (bit 3).
+_NIBBLE_RC_LUT = torch.tensor(
+    [3, 2, 1, 0, 4, 4, 4, 4, 11, 10, 9, 8, 12, 12, 12, 12], dtype=torch.uint8
+)
+
+
+def pack_nibbles_np(nibbles):
+    """Pack 2D uint8 array of nibbles (N, width) into (N, ceil(width / 2)) uint8 bytes."""
+    n_rows, width = nibbles.shape
+    out = np.empty((n_rows, (width + 1) // 2), dtype=np.uint8)
+    even_pairs = width // 2
+    if even_pairs > 0:
+        out[:, :even_pairs] = (
+            (nibbles[:, 0 : 2 * even_pairs : 2] << 4)
+            | nibbles[:, 1 : 2 * even_pairs : 2]
+        )
+    if width % 2 == 1:
+        out[:, -1] = nibbles[:, -1] << 4
+    return out
+
+
+def unpack_nibble_batch(packed_bytes, width):
+    """Unpack uint8 tensor of shape (..., ceil(width / 2)) into (..., width) uint8 nibbles.
+
+    Works on both CPU and CUDA tensors without auxiliary metadata.
+    Extract base codes with `nibbles & 0x07` and repeat flags with `nibbles >> 3`.
+    """
+    hi = packed_bytes >> 4
+    lo = packed_bytes & 0x0F
+    nibbles = torch.stack((hi, lo), dim=-1).flatten(-2)
+    return nibbles[..., :width]
 
 
 def _read_regions_table(peak_file, chrom_list):
@@ -46,17 +81,18 @@ def _compute_midpoints(peak_data, is_narrowpeak):
     return starts + (ends - starts) // 2
 
 
-def _extract_repeat_bits(genome_fa, chroms, starts, width, chunk_size=16384):
-    """Extract lowercase repeat mask from a soft-masked FASTA, packed at 1 bit/base.
+def _extract_nibble_packed(
+    genome_fa, chroms, starts, width, n_jobs=4, chunk_size=16384
+):
+    """Single-pass FASTA extraction into 4-bit soft-mask-aware nibble bytes.
 
-    Uses memory-mapped FASTA reads via the .fai index when possible, falling back
-    to pyfaidx slicing for compressed or non-mappable FASTA files.
+    Uses memory-mapped .fai byte-offset reads when possible (optionally parallelized
+    across chunks with threads), falling back to pyfaidx for compressed FASTA files.
     """
     n_loci = len(starts)
-    n_bytes = (width + 7) // 8
-    repeat_bits = np.empty((n_loci, n_bytes), dtype=np.uint8)
+    packed = np.empty((n_loci, (width + 1) // 2), dtype=np.uint8)
     if n_loci == 0:
-        return repeat_bits
+        return packed
 
     fasta = pyfaidx.Fasta(os.fspath(genome_fa), one_based_attributes=False)
     try:
@@ -87,23 +123,34 @@ def _extract_repeat_bits(genome_fa, chroms, starts, width, chunk_size=16384):
                         fasta_buf = np.frombuffer(fasta_map, dtype=np.uint8)
                         buf_len = len(fasta_buf)
                         pos_offsets = np.arange(width, dtype=np.int64)[None, :]
-                        mmap_ok = True
-                        for c in range(0, n_loci, chunk_size):
-                            end_c = min(c + chunk_size, n_loci)
-                            s = starts[c:end_c, None]
-                            lenc = line_bases[c:end_c, None]
-                            lenb = line_bytes[c:end_c, None]
-                            off = offsets[c:end_c, None]
+                        ranges = [
+                            (c, min(c + chunk_size, n_loci))
+                            for c in range(0, n_loci, chunk_size)
+                        ]
+
+                        def _process_chunk(bounds):
+                            c0, c1 = bounds
+                            s = starts[c0:c1, None]
+                            lenc = line_bases[c0:c1, None]
+                            lenb = line_bytes[c0:c1, None]
+                            off = offsets[c0:c1, None]
                             b = s + pos_offsets
                             pos = off + (b // lenc) * lenb + (b % lenc)
                             if pos.max() >= buf_len:
-                                mmap_ok = False
-                                break
+                                return False
                             raw = fasta_buf[pos]
-                            is_lower = (raw >= 97) & (raw <= 122)
-                            repeat_bits[c:end_c] = np.packbits(is_lower, axis=1)
+                            nibbles = _ASCII_TO_NIBBLE[raw]
+                            packed[c0:c1] = pack_nibbles_np(nibbles)
+                            return True
+
+                        workers = max(1, int(n_jobs)) if n_jobs != -1 else (os.cpu_count() or 1)
+                        if workers > 1 and len(ranges) > 1:
+                            with ThreadPoolExecutor(max_workers=min(workers, len(ranges))) as pool:
+                                results = list(pool.map(_process_chunk, ranges))
+                            used_mmap = all(results)
+                        else:
+                            used_mmap = all(_process_chunk(r) for r in ranges)
                         del fasta_buf
-                        used_mmap = mmap_ok
                     finally:
                         fasta_map.close()
 
@@ -111,12 +158,12 @@ def _extract_repeat_bits(genome_fa, chroms, starts, width, chunk_size=16384):
             for i in range(n_loci):
                 seq_str = fasta[str(chroms[i])][int(starts[i]) : int(starts[i]) + width].seq
                 raw = np.frombuffer(seq_str.encode("ascii"), dtype=np.uint8)
-                is_lower = (raw >= 97) & (raw <= 122)
-                repeat_bits[i] = np.packbits(is_lower)
+                nibbles = _ASCII_TO_NIBBLE[raw][None, :]
+                packed[i] = pack_nibbles_np(nibbles)[0]
     finally:
         fasta.close()
 
-    return repeat_bits
+    return packed
 
 
 def _stretch_repeat_mask_1d(raw_repeats, min_stretch):
@@ -141,14 +188,7 @@ def _stretch_repeat_mask_1d(raw_repeats, min_stretch):
 
 
 def _cache_subdir(
-    cache_dir,
-    peak_file,
-    genome_fa,
-    chrom_list,
-    seq_len,
-    max_jitter,
-    is_narrowpeak,
-    with_repeats,
+    cache_dir, peak_file, genome_fa, chrom_list, seq_len, max_jitter, is_narrowpeak
 ):
     """Build a deterministic cache subdirectory keyed on input files and parameters."""
     peak_abs = os.path.abspath(os.fspath(peak_file))
@@ -156,6 +196,7 @@ def _cache_subdir(
     peak_stat = os.stat(peak_abs)
     genome_stat = os.stat(genome_abs)
     payload = {
+        "format": "nibble_v1",
         "peak_file": peak_abs,
         "peak_size": peak_stat.st_size,
         "peak_mtime_ns": peak_stat.st_mtime_ns,
@@ -166,109 +207,98 @@ def _cache_subdir(
         "seq_len": int(seq_len),
         "max_jitter": int(max_jitter),
         "is_narrowpeak": bool(is_narrowpeak),
-        "with_repeats": bool(with_repeats),
     }
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
-    return os.path.join(cache_dir, f"packed_{digest}"), payload
+    return os.path.join(cache_dir, f"nibble_{digest}"), payload
 
 
-def _load_or_build_packed(
+def _load_or_build_nibble_packed(
     peak_file,
     genome_fa,
     chrom_list,
     seq_len,
     max_jitter,
     is_narrowpeak,
-    with_repeats,
     n_jobs=4,
     cache_dir=None,
     mmap_cache=True,
-    verbose=False,
 ):
-    """Extract loci into a tangermeme PackedSequence (+ optional 1-bit repeat mask)."""
+    """Extract loci into 4-bit soft-mask-aware nibble bytes (optionally cached & mmapped)."""
     cache_path = None
     cache_meta = None
     if cache_dir is not None:
         cache_path, cache_meta = _cache_subdir(
-            cache_dir,
-            peak_file,
-            genome_fa,
-            chrom_list,
-            seq_len,
-            max_jitter,
-            is_narrowpeak,
-            with_repeats,
+            cache_dir, peak_file, genome_fa, chrom_list, seq_len, max_jitter, is_narrowpeak
         )
         meta_file = os.path.join(cache_path, "cache_meta.json")
-        seqs_dir = os.path.join(cache_path, "seqs")
-        rep_file = os.path.join(cache_path, "repeat_bits.npy")
-        if os.path.exists(meta_file) and os.path.exists(os.path.join(seqs_dir, "meta.json")):
-            if (not with_repeats) or os.path.exists(rep_file):
-                seqs = PackedSequence.load(seqs_dir, mmap=mmap_cache)
-                repeat_bits = (
-                    np.load(rep_file, mmap_mode="r" if mmap_cache else None)
-                    if with_repeats
-                    else None
-                )
-                return seqs, repeat_bits, None
+        packed_file = os.path.join(cache_path, "packed.npy")
+        if os.path.exists(meta_file) and os.path.exists(packed_file):
+            packed = np.load(packed_file, mmap_mode="r" if mmap_cache else None)
+            return packed, None
 
     peak_data = _read_regions_table(peak_file, chrom_list)
+    if len(peak_data) == 0:
+        raise ValueError(
+            f"No loci found in {peak_file} on chromosomes {list(chrom_list)}."
+        )
+
+    fasta = pyfaidx.Fasta(os.fspath(genome_fa), one_based_attributes=False)
+    try:
+        chrom_lengths = {str(k): len(v) for k, v in fasta.items()}
+    finally:
+        fasta.close()
+
+    chroms = peak_data[0].to_numpy()
+    missing = sorted(set(chroms) - set(chrom_lengths))
+    if missing:
+        raise ValueError(
+            f"Loci are on chromosomes absent from {genome_fa}: {', '.join(missing)}"
+        )
+
+    width = seq_len + 2 * max_jitter
     mids = _compute_midpoints(peak_data, is_narrowpeak=is_narrowpeak)
-    loci_df = pd.DataFrame(
-        {
-            "chrom": peak_data[0].to_numpy(),
-            "start": mids,
-            "end": mids,
-        }
-    )
+    win_starts = mids - (seq_len // 2) - max_jitter
+    win_ends = win_starts + width
+    max_lens = np.array([chrom_lengths[c] for c in chroms], dtype=np.int64)
+    kept_mask = (win_starts >= 0) & (win_ends <= max_lens)
 
-    seqs, kept_mask = extract_loci(
-        loci=loci_df,
-        sequences=genome_fa,
-        in_window=seq_len,
-        max_jitter=max_jitter,
-        summits=False,
-        alphabet=_ALPHABET,
-        ignore=_IGNORE_IUPAC,
-        return_mask=True,
-        return_packed=True,
+    if not kept_mask.any():
+        raise ValueError(
+            "No loci remain after chromosome-boundary filtering for "
+            f"seq_len={seq_len}, max_jitter={max_jitter}."
+        )
+
+    packed = _extract_nibble_packed(
+        genome_fa=genome_fa,
+        chroms=chroms[kept_mask],
+        starts=win_starts[kept_mask],
+        width=width,
         n_jobs=n_jobs,
-        verbose=verbose,
     )
-
-    kept_np = kept_mask.numpy()
-    repeat_bits = None
-    if with_repeats:
-        width = seq_len + 2 * max_jitter
-        kept_chroms = loci_df["chrom"].to_numpy()[kept_np]
-        kept_starts = mids[kept_np] - (seq_len // 2) - max_jitter
-        repeat_bits = _extract_repeat_bits(genome_fa, kept_chroms, kept_starts, width)
 
     if cache_path is not None:
         os.makedirs(cache_path, exist_ok=True)
-        seqs.save(os.path.join(cache_path, "seqs"))
-        if with_repeats:
-            rep_tmp = os.path.join(cache_path, f"repeat_bits.{os.getpid()}.tmp.npy")
-            np.save(rep_tmp, repeat_bits)
-            os.replace(rep_tmp, os.path.join(cache_path, "repeat_bits.npy"))
+        packed_tmp = os.path.join(cache_path, f"packed.{os.getpid()}.tmp.npy")
+        np.save(packed_tmp, packed)
+        os.replace(packed_tmp, os.path.join(cache_path, "packed.npy"))
         meta_tmp = os.path.join(cache_path, f"cache_meta.{os.getpid()}.tmp.json")
         with open(meta_tmp, "w") as f:
             json.dump(cache_meta, f, indent=2)
         os.replace(meta_tmp, os.path.join(cache_path, "cache_meta.json"))
         if mmap_cache:
-            seqs = PackedSequence.load(os.path.join(cache_path, "seqs"), mmap=True)
-            if with_repeats:
-                repeat_bits = np.load(
-                    os.path.join(cache_path, "repeat_bits.npy"), mmap_mode="r"
-                )
+            packed = np.load(os.path.join(cache_path, "packed.npy"), mmap_mode="r")
 
-    return seqs, repeat_bits, (peak_data, kept_np)
+    return packed, (peak_data, kept_mask)
 
 
-class _PackedPeakDataset(Dataset):
-    """Base Dataset backed by tangermeme.utils.PackedSequence (2 bits/base)."""
+class _NibblePackedPeakDataset(Dataset):
+    """Base Dataset backed by 4-bit soft-mask-aware nibble packing (2 bp/byte).
+
+    Each base stores 3-bit token identity (A=0, C=1, G=2, T=3, N=4) and 1-bit
+    soft-mask repeat flag (uppercase=0, lowercase=1) in a single contiguous uint8 array.
+    """
 
     def __init__(
         self,
@@ -299,66 +329,53 @@ class _PackedPeakDataset(Dataset):
         self.min_stretch = int(min_stretch)
         self._with_repeats = bool(with_repeats)
 
-        self.seqs, self.repeat_bits, _ = _load_or_build_packed(
+        self.packed, _ = _load_or_build_nibble_packed(
             peak_file=peak_file,
             genome_fa=genome_fa,
             chrom_list=self.chrom_list,
             seq_len=self.seq_len,
             max_jitter=self._max_jitter,
             is_narrowpeak=is_narrowpeak,
-            with_repeats=self._with_repeats,
             n_jobs=n_jobs,
             cache_dir=cache_dir,
             mmap_cache=mmap_cache,
-            verbose=verbose,
         )
 
     def __len__(self):
-        return len(self.seqs)
+        return len(self.packed)
 
     def _decode_batch(self, indices):
         batch_size = len(indices)
-        # Single vectorized Numba unpack for the entire batch
-        codes = self.seqs[indices].to_codes().to(torch.long)
+        packed_batch = torch.from_numpy(np.asarray(self.packed[indices]))
+        nibbles = unpack_nibble_batch(packed_batch, self._width)
 
         if self.mode == "train" and self._max_jitter > 0:
             offsets = torch.randint(0, 2 * self._max_jitter + 1, (batch_size,))
             pos = offsets[:, None] + torch.arange(self.seq_len, dtype=torch.long)[None, :]
-            seqs = codes.gather(1, pos)
+            nibbles = nibbles.gather(1, pos)
         else:
-            pos = None
-            seqs = codes[:, : self.seq_len]
-
-        repeats = None
-        if self._with_repeats:
-            bits = np.asarray(self.repeat_bits[indices])
-            unpacked = np.unpackbits(bits, axis=1)[:, : self._width]
-            if pos is not None:
-                raw_rep = unpacked[np.arange(batch_size)[:, None], pos.numpy()]
-            else:
-                raw_rep = unpacked[:, : self.seq_len]
-
-            if self.min_stretch > 0:
-                rep_arr = np.zeros_like(raw_rep)
-                # Fast-path: only scan rows that can possibly contain a stretch > min_stretch
-                candidate_rows = np.flatnonzero(raw_rep.sum(axis=1) > self.min_stretch)
-                for r in candidate_rows:
-                    rep_arr[r] = _stretch_repeat_mask_1d(raw_rep[r], self.min_stretch)
-            else:
-                rep_arr = raw_rep.copy()
-
-            repeats = torch.from_numpy(rep_arr).to(torch.long)
+            nibbles = nibbles[:, : self.seq_len]
 
         if self.mode == "train" and self._rev_comp_prob > 0.0:
             rc_mask = torch.rand(batch_size) < self._rev_comp_prob
             if rc_mask.any():
-                seqs[rc_mask] = _RC_LUT[seqs[rc_mask]].flip(1)
-                if repeats is not None:
-                    repeats[rc_mask] = repeats[rc_mask].flip(1)
+                nibbles[rc_mask] = _NIBBLE_RC_LUT[nibbles[rc_mask].long()].flip(1)
 
-        if self._with_repeats:
-            return seqs, repeats
-        return seqs
+        seqs = (nibbles & 0x07).to(torch.long)
+        if not self._with_repeats:
+            return seqs
+
+        raw_rep = (nibbles >> 3).numpy()
+        if self.min_stretch > 0:
+            rep_arr = np.zeros_like(raw_rep)
+            candidate_rows = np.flatnonzero(raw_rep.sum(axis=1) > self.min_stretch)
+            for r in candidate_rows:
+                rep_arr[r] = _stretch_repeat_mask_1d(raw_rep[r], self.min_stretch)
+            repeats = torch.from_numpy(rep_arr).to(torch.long)
+        else:
+            repeats = torch.from_numpy(raw_rep.copy()).to(torch.long)
+
+        return seqs, repeats
 
     def __getitems__(self, indices):
         if self._with_repeats:
@@ -375,8 +392,8 @@ class _PackedPeakDataset(Dataset):
         return seqs[0]
 
 
-class NarrowpeakDataset(_PackedPeakDataset):
-    """Dataset class for narrowPeak (10-column) data backed by tangermeme PackedSequence."""
+class NarrowpeakDataset(_NibblePackedPeakDataset):
+    """Dataset class for narrowPeak (10-column) data backed by 4-bit nibble packing."""
 
     def __init__(
         self,
@@ -410,8 +427,8 @@ class NarrowpeakDataset(_PackedPeakDataset):
         )
 
 
-class BedDataset(_PackedPeakDataset):
-    """Dataset class for BED (3-column) data backed by tangermeme PackedSequence."""
+class BedDataset(_NibblePackedPeakDataset):
+    """Dataset class for BED (3-column) data backed by 4-bit nibble packing."""
 
     def __init__(
         self,
@@ -445,8 +462,8 @@ class BedDataset(_PackedPeakDataset):
         )
 
 
-class NarrowpeakDatasetWithRepeatMasking(_PackedPeakDataset):
-    """narrowPeak Dataset with soft-masked repeat tracking backed by tangermeme PackedSequence."""
+class NarrowpeakDatasetWithRepeatMasking(_NibblePackedPeakDataset):
+    """narrowPeak Dataset with soft-masked repeat tracking backed by 4-bit nibble packing."""
 
     def __init__(
         self,
@@ -481,8 +498,8 @@ class NarrowpeakDatasetWithRepeatMasking(_PackedPeakDataset):
         )
 
 
-class BedDatasetWithRepeatMasking(_PackedPeakDataset):
-    """BED Dataset with soft-masked repeat tracking backed by tangermeme PackedSequence."""
+class BedDatasetWithRepeatMasking(_NibblePackedPeakDataset):
+    """BED Dataset with soft-masked repeat tracking backed by 4-bit nibble packing."""
 
     def __init__(
         self,
@@ -518,7 +535,7 @@ class BedDatasetWithRepeatMasking(_PackedPeakDataset):
 
 
 class BedDatasetWithComponents(Dataset):
-    """Component-grouped BED Dataset backed by tangermeme PackedSequence."""
+    """Component-grouped BED Dataset backed by 4-bit nibble packing."""
 
     def __init__(
         self,
@@ -538,27 +555,22 @@ class BedDatasetWithComponents(Dataset):
         self._rev_comp_prob = float(rev_comp_prob)
         self._jitter = int(jitter)
         self._max_jitter = self._jitter if mode == "train" else 0
+        self._width = self.seq_len + 2 * self._max_jitter
         self.chrom_list = list(chrom_list)
 
-        peak_data = _read_regions_table(peak_file, self.chrom_list)
-        mids = _compute_midpoints(peak_data, is_narrowpeak=False)
-        loci_df = pd.DataFrame(
-            {"chrom": peak_data[0].to_numpy(), "start": mids, "end": mids}
-        )
-        self.seqs, kept_mask = extract_loci(
-            loci=loci_df,
-            sequences=genome_fa,
-            in_window=self.seq_len,
+        self.packed, meta = _load_or_build_nibble_packed(
+            peak_file=peak_file,
+            genome_fa=genome_fa,
+            chrom_list=self.chrom_list,
+            seq_len=self.seq_len,
             max_jitter=self._max_jitter,
-            summits=False,
-            alphabet=_ALPHABET,
-            ignore=_IGNORE_IUPAC,
-            return_mask=True,
-            return_packed=True,
+            is_narrowpeak=False,
             n_jobs=n_jobs,
-            verbose=verbose,
+            cache_dir=None,
+            mmap_cache=False,
         )
-        kept_df = peak_data.loc[kept_mask.numpy()].reset_index(drop=True)
+        peak_data, kept_mask = meta
+        kept_df = peak_data.loc[kept_mask].reset_index(drop=True)
         component_col = kept_df.columns[-1]
         self.assignments = {}
         for seq_idx, comp in enumerate(kept_df[component_col].values):
@@ -570,19 +582,22 @@ class BedDatasetWithComponents(Dataset):
 
     def _decode_indices(self, seq_indices):
         batch_size = len(seq_indices)
-        codes = self.seqs[seq_indices].to_codes().to(torch.long)
+        packed_batch = torch.from_numpy(np.asarray(self.packed[seq_indices]))
+        nibbles = unpack_nibble_batch(packed_batch, self._width)
+
         if self.mode == "train" and self._max_jitter > 0:
             offsets = torch.randint(0, 2 * self._max_jitter + 1, (batch_size,))
             pos = offsets[:, None] + torch.arange(self.seq_len, dtype=torch.long)[None, :]
-            seqs = codes.gather(1, pos)
+            nibbles = nibbles.gather(1, pos)
         else:
-            seqs = codes[:, : self.seq_len]
+            nibbles = nibbles[:, : self.seq_len]
 
         if self.mode == "train" and self._rev_comp_prob > 0.0:
             rc_mask = torch.rand(batch_size) < self._rev_comp_prob
             if rc_mask.any():
-                seqs[rc_mask] = _RC_LUT[seqs[rc_mask]].flip(1)
-        return seqs
+                nibbles[rc_mask] = _NIBBLE_RC_LUT[nibbles[rc_mask].long()].flip(1)
+
+        return (nibbles & 0x07).to(torch.long)
 
     def __getitems__(self, indices):
         seq_indices = [
