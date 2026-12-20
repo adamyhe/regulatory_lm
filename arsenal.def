@@ -12,7 +12,7 @@ From: pytorch/pytorch:2.14.1-cuda12.6-cudnn9-devel
     export TOKENIZERS_PARALLELISM=false
 
 %post
-    set -euo pipefail
+    set -eu
 
     pip install --no-cache-dir \
         numpy \
