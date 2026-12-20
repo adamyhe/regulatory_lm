@@ -27,8 +27,10 @@ from .model import (
     SimpleLMDecoder,
 )
 from .utils import (
+    clean_state_dict,
     cleanup_distributed,
     create_grad_scaler,
+    find_latest_checkpoint,
     init_wandb,
     is_main_process,
     resolve_amp_settings,
@@ -36,6 +38,7 @@ from .utils import (
     seed_worker,
     set_seed,
     setup_distributed,
+    unwrap_model,
 )
 
 OPTIMIZERS = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW}
@@ -213,6 +216,7 @@ def train_model(
     compile_model=True,
     use_amp=True,
     save_every_n_epochs=1,
+    resume_ckpt=None,
     wandb_run=None,
     log_every_n_steps=50,
 ):
@@ -250,21 +254,47 @@ def train_model(
     optimizer = optimizer_cls(model.parameters(), **optimizer_params)
     scaler = create_grad_scaler(use_scaler, device_type=device.type)
 
+    start_epoch = 0
+    counter = 0
+    best_valid_epoch_loss = float("inf")
+    global_step = 0
+
+    if resume_ckpt is not None:
+        ckpt = torch.load(resume_ckpt, map_location=device, weights_only=False)
+        unwrap_model(model).load_state_dict(clean_state_dict(ckpt["model_state"]))
+        if "optimizer_state" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state"])
+        if "scaler_state" in ckpt and scaler.is_enabled():
+            scaler.load_state_dict(ckpt["scaler_state"])
+        start_epoch = int(ckpt["epoch"]) + 1
+        global_step = int(ckpt.get("global_step", 0))
+        best_valid_epoch_loss = float(
+            ckpt.get("best_valid_epoch_loss", ckpt.get("validation_loss", float("inf")))
+        )
+        counter = int(ckpt.get("early_stopping_counter", 0))
+        if is_main:
+            print(
+                f"Resumed from {resume_ckpt}: start_epoch={start_epoch}, "
+                f"global_step={global_step}, best_valid_loss={best_valid_epoch_loss:.6f}"
+            )
+        if start_epoch >= num_epochs:
+            if is_main:
+                print(f"Training already completed ({start_epoch}/{num_epochs} epochs).")
+            return
+
     log_file = None
     if is_main:
         log_path = os.path.join(output_dir, "train_log.tsv")
-        log_file = open(log_path, "w")
-        log_file.write(
-            "epoch\ttrain_loss\ttrain_fourier_loss\ttrain_lm_loss\t"
-            "valid_loss\tvalid_fourier_loss\tvalid_lm_loss\n"
-        )
+        file_exists = os.path.isfile(log_path) and os.path.getsize(log_path) > 0
+        log_file = open(log_path, "a" if (resume_ckpt is not None and file_exists) else "w")
+        if not (resume_ckpt is not None and file_exists):
+            log_file.write(
+                "epoch\ttrain_loss\ttrain_fourier_loss\ttrain_lm_loss\t"
+                "valid_loss\tvalid_fourier_loss\tvalid_lm_loss\n"
+            )
 
     try:
-        counter = 0
-        best_valid_epoch_loss = float("inf")
-        global_step = 0
-
-        for epoch in range(num_epochs):
+        for epoch in range(start_epoch, num_epochs):
             epoch_start = time.perf_counter()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -357,6 +387,23 @@ def train_model(
                     f"{valid_epoch_fourier_loss}\t{valid_epoch_lm_loss}\n"
                 )
                 log_file.flush()
+                extra_ckpt_state = {
+                    "global_step": global_step,
+                    "best_valid_epoch_loss": best_valid_epoch_loss,
+                    "early_stopping_counter": counter,
+                    "wandb_run_id": wandb_run.id if wandb_run is not None else None,
+                }
+                if scaler.is_enabled():
+                    extra_ckpt_state["scaler_state"] = scaler.state_dict()
+
+                save_model(
+                    model,
+                    optimizer,
+                    valid_epoch_loss,
+                    epoch,
+                    os.path.join(output_dir, "last.pt"),
+                    extra_state=extra_ckpt_state,
+                )
                 if save_every_n_epochs > 0 and (
                     (epoch + 1) % save_every_n_epochs == 0 or epoch == num_epochs - 1
                 ):
@@ -366,6 +413,7 @@ def train_model(
                         valid_epoch_loss,
                         epoch,
                         os.path.join(output_dir, f"checkpoint_{epoch}.pt"),
+                        extra_state=extra_ckpt_state,
                     )
                 if improved:
                     save_model(
@@ -374,6 +422,7 @@ def train_model(
                         valid_epoch_loss,
                         epoch,
                         os.path.join(output_dir, "best.pt"),
+                        extra_state=extra_ckpt_state,
                     )
                 if wandb_run is not None:
                     wandb_run.log(
@@ -441,15 +490,35 @@ def main():
         set_seed(args["seed"])
 
         output_dir = args["output_dir"]
-        run_dir = (
-            os.path.join(output_dir, f"run_{time.strftime('%Y%m%d_%H%M%S')}")
-            if is_main
-            else ""
-        )
-        if is_distributed:
-            run_dir_list = [run_dir]
-            dist.broadcast_object_list(run_dir_list, src=0)
-            run_dir = run_dir_list[0]
+        resume_enabled = bool(args.get("resume", False))
+        if resume_enabled:
+            run_dir = output_dir
+        else:
+            run_dir = (
+                os.path.join(output_dir, f"run_{time.strftime('%Y%m%d_%H%M%S')}")
+                if is_main
+                else ""
+            )
+            if is_distributed:
+                run_dir_list = [run_dir]
+                dist.broadcast_object_list(run_dir_list, src=0)
+                run_dir = run_dir_list[0]
+
+        resume_ckpt = None
+        resume_wandb_id = None
+        if resume_enabled:
+            if is_main:
+                resume_ckpt = find_latest_checkpoint(run_dir)
+                if resume_ckpt is not None:
+                    ckpt_meta = torch.load(
+                        resume_ckpt, map_location="cpu", weights_only=False
+                    )
+                    resume_wandb_id = ckpt_meta.get("wandb_run_id", None)
+                    del ckpt_meta
+            if is_distributed:
+                ckpt_list = [resume_ckpt]
+                dist.broadcast_object_list(ckpt_list, src=0)
+                resume_ckpt = ckpt_list[0]
 
         if is_main:
             print(f"Saving to {run_dir}")
@@ -557,6 +626,7 @@ def main():
             args,
             run_dir,
             is_main=is_main,
+            resume_run_id=resume_wandb_id,
             extra_config={
                 "world_size": world_size,
                 "effective_batch_size": args["batch_size"] * world_size,
@@ -598,6 +668,7 @@ def main():
             compile_model=args.get("compile", True),
             use_amp=use_amp,
             save_every_n_epochs=int(args.get("save_every_n_epochs", 1)),
+            resume_ckpt=resume_ckpt,
             wandb_run=wandb_run,
             log_every_n_steps=log_every_n_steps,
         )

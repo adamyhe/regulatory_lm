@@ -1,6 +1,8 @@
+import glob
 import math
 import os
 import random
+import re
 
 import numpy as np
 import torch
@@ -34,7 +36,15 @@ def clean_state_dict(state_dict):
     return cleaned
 
 
-def save_model(model, optimizer, validation_loss, epoch, save_path, scheduler=None):
+def save_model(
+    model,
+    optimizer,
+    validation_loss,
+    epoch,
+    save_path,
+    scheduler=None,
+    extra_state=None,
+):
     raw_model = unwrap_model(model)
     save_dict = {
         "model_state": raw_model.state_dict(),
@@ -44,8 +54,32 @@ def save_model(model, optimizer, validation_loss, epoch, save_path, scheduler=No
     }
     if scheduler is not None:
         save_dict["scheduler_state"] = scheduler.state_dict()
+    if extra_state:
+        save_dict.update(extra_state)
 
-    torch.save(save_dict, save_path)
+    # Atomic write so preemption mid-save never corrupts an existing checkpoint
+    tmp_path = f"{save_path}.{os.getpid()}.tmp"
+    torch.save(save_dict, tmp_path)
+    os.replace(tmp_path, save_path)
+
+
+def find_latest_checkpoint(run_dir):
+    """Return path to last.pt or the highest-epoch checkpoint_*.pt in run_dir, or None."""
+    if not run_dir or not os.path.isdir(run_dir):
+        return None
+    last_path = os.path.join(run_dir, "last.pt")
+    if os.path.isfile(last_path):
+        return last_path
+    best_epoch = -1
+    best_path = None
+    for path in glob.glob(os.path.join(run_dir, "checkpoint_*.pt")):
+        m = re.search(r"checkpoint_(\d+)\.pt$", os.path.basename(path))
+        if m:
+            ep = int(m.group(1))
+            if ep > best_epoch:
+                best_epoch = ep
+                best_path = path
+    return best_path
 
 
 def load_model(model, optimizer, load_path, map_location=None):
@@ -150,7 +184,7 @@ def create_grad_scaler(use_scaler, device_type="cuda"):
     return torch.cuda.amp.GradScaler(enabled=use_scaler)
 
 
-def init_wandb(args, run_dir, is_main, extra_config=None):
+def init_wandb(args, run_dir, is_main, extra_config=None, resume_run_id=None):
     """Initialize Weights & Biases on rank 0 when enabled in config."""
     if not is_main:
         return None
@@ -173,7 +207,7 @@ def init_wandb(args, run_dir, is_main, extra_config=None):
     if extra_config:
         config.update(extra_config)
 
-    run = wandb.init(
+    init_kwargs = dict(
         project=wandb_cfg.get("project", "regulatory_lm"),
         entity=wandb_cfg.get("entity", None),
         name=wandb_cfg.get("name", os.path.basename(run_dir)),
@@ -183,4 +217,9 @@ def init_wandb(args, run_dir, is_main, extra_config=None):
         dir=run_dir,
         config=config,
     )
+    if resume_run_id:
+        init_kwargs["id"] = resume_run_id
+        init_kwargs["resume"] = "allow"
+
+    run = wandb.init(**init_kwargs)
     return run
