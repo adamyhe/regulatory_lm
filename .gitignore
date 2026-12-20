@@ -1,0 +1,15 @@
+# Environments & containers
+.venv/
+*.sif
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Experiment & cache outputs
+wandb/
+*.pt
+*.pth
+packed_cache/

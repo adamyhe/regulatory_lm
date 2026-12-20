@@ -176,6 +176,8 @@ def train_model(
     world_size=1,
     train_sampler=None,
     compile_model=True,
+    use_amp=True,
+    save_every_n_epochs=1,
     wandb_run=None,
     log_every_n_steps=50,
 ):
@@ -183,7 +185,7 @@ def train_model(
     is_main = is_main_process(rank)
     param_count = sum(p.numel() for p in model.parameters())
     amp_enabled, amp_dtype, use_scaler, model_dtype = resolve_amp_settings(
-        float_dtype, device
+        float_dtype, device, use_amp=use_amp
     )
 
     if is_main:
@@ -288,13 +290,24 @@ def train_model(
                 )
                 log_file.write(f"{epoch}\t{train_epoch_loss}\t{valid_epoch_loss}\n")
                 log_file.flush()
-                save_model(
-                    model,
-                    optimizer,
-                    valid_epoch_loss,
-                    epoch,
-                    os.path.join(output_dir, f"checkpoint_{epoch}.pt"),
-                )
+                if save_every_n_epochs > 0 and (
+                    (epoch + 1) % save_every_n_epochs == 0 or epoch == num_epochs - 1
+                ):
+                    save_model(
+                        model,
+                        optimizer,
+                        valid_epoch_loss,
+                        epoch,
+                        os.path.join(output_dir, f"checkpoint_{epoch}.pt"),
+                    )
+                if improved:
+                    save_model(
+                        model,
+                        optimizer,
+                        valid_epoch_loss,
+                        epoch,
+                        os.path.join(output_dir, "best.pt"),
+                    )
                 if wandb_run is not None:
                     wandb_run.log(
                         {
@@ -459,8 +472,9 @@ def main():
 
         optimizer_cls = OPTIMIZERS[args["optimizer"]]
         float_dtype = FLOAT_DTYPES[args["float_dtype"]]
+        use_amp = bool(args.get("use_amp", True))
         amp_enabled, amp_dtype, use_scaler, model_dtype = resolve_amp_settings(
-            float_dtype, device
+            float_dtype, device, use_amp=use_amp
         )
 
         wandb_cfg = args.get("wandb") or {}
@@ -503,6 +517,8 @@ def main():
             world_size=world_size,
             train_sampler=train_sampler,
             compile_model=args.get("compile", True),
+            use_amp=use_amp,
+            save_every_n_epochs=int(args.get("save_every_n_epochs", 1)),
             wandb_run=wandb_run,
             log_every_n_steps=log_every_n_steps,
         )

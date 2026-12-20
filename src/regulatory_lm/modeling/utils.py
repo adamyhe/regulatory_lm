@@ -123,14 +123,18 @@ def is_main_process(rank):
     return rank == 0
 
 
-def resolve_amp_settings(float_dtype, device):
-    """Resolve AMP autocasting vs full-precision settings.
+def resolve_amp_settings(float_dtype, device, use_amp=True):
+    """Resolve AMP autocasting vs pure-dtype settings.
 
-    For bfloat16 and float16, model master weights and optimizer states stay in
-    float32 and torch.amp.autocast handles mixed precision during forward/loss.
-    GradScaler is enabled only for float16 on CUDA.
+    When use_amp=True (default) and float_dtype is bfloat16 or float16, model
+    master weights and optimizer states stay in float32 and torch.amp.autocast
+    handles mixed precision during forward/loss (with GradScaler for float16).
+    When use_amp=False, the model weights are cast directly to float_dtype
+    (useful only for reproducing legacy pure-bf16 behavior).
     """
     if float_dtype in (torch.bfloat16, torch.float16):
+        if not use_amp:
+            return False, float_dtype, False, float_dtype
         if device.type == "cuda":
             return True, float_dtype, (float_dtype == torch.float16), torch.float32
         if float_dtype == torch.bfloat16:

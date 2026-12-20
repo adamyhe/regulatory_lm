@@ -6,6 +6,12 @@ Pretrained models and relevant data not from other publications can be found at 
 
 To set up a conda environment for this repo, run `bash setup_env.sh [ENV NAME]`
 
+Alternatively (recommended on CentOS 7 / older glibc HPC clusters for modern PyTorch + Triton + CUDA 12.6), build the Apptainer container:
+
+`apptainer build arsenal.sif arsenal.def`
+
+and launch training with `apptainer exec --nv --bind /oak:/oak,/scratch:/scratch --pwd src arsenal.sif torchrun --standalone --nproc_per_node=[NUM_GPUS] -m regulatory_lm.modeling.train_peaks_with_repeat_suppression_and_fourier_loss [PATH_TO_CONFIG]`.
+
 # Model Training
 To train an ARSENAL model, you will need a config yml file. Examples can be found in the src/regulatory_lm/config/ folder. This file should contain all the relevant parameters for the model's embedder, encoder, and decoder (lm head) modules, relevant training parameters (learning rate, number of epochs, mask probability, etc...), and relevant data files (training dataset, reference genome, etc...)
 

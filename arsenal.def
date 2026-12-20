@@ -1,0 +1,39 @@
+Bootstrap: docker
+From: pytorch/pytorch:2.14.1-cuda12.6-cudnn9-devel
+
+%labels
+    Author adamyhe
+    Project ARSENAL (regulatory_lm)
+    Description Modern PyTorch + Triton + CUDA 12.6 container for ARSENAL training and evaluation on Sherlock
+
+%environment
+    export PYTHONUNBUFFERED=1
+    export PIP_NO_CACHE_DIR=1
+    export TOKENIZERS_PARALLELISM=false
+
+%post
+    set -euo pipefail
+
+    pip install --no-cache-dir \
+        numpy \
+        scipy \
+        pandas \
+        tqdm \
+        h5py \
+        scikit-learn \
+        pyfaidx \
+        pyyaml \
+        transformers \
+        rotary-embedding-torch \
+        modisco-lite \
+        wandb \
+        matplotlib \
+        seaborn \
+        cython
+
+    # Build source-only genomics helpers (pyBigWig falls back to local-only mode if libcurl headers are absent)
+    pip install --no-cache-dir ncls || true
+    pip install --no-cache-dir pyBigWig || CFLAGS="-DNOCURL" pip install --no-cache-dir pyBigWig || true
+
+%runscript
+    exec python "$@"
