@@ -1,387 +1,597 @@
-from torch.utils.data import DataLoader, Dataset
-import pandas as pd
-import numpy as np
+import hashlib
+import json
+import mmap
 import os
+import random
+
+import numpy as np
+import pandas as pd
 import pyfaidx
 import torch
-import random
-import hashlib
-from .utils import encode_sequence, rev_comp
-import json
+from torch.utils.data import Dataset
 
-class NarrowpeakDataset(Dataset):
-	def __init__(self, peak_file, genome_fa, chrom_list, mode="train", seq_len=350, rev_comp_prob=0.5, jitter=50):
-		'''
-		Dataset class for narrowpeak (10 column) data type
-		Required parameters are:
-		-peak_file: file name of list of peaks/regions
-		-genome_fa: reference genome file
-		-chrom_list: list of chromosomes to consider
-		-mode: "train" or otherwise, decides whether reverse complementing and jittering are done
-		-seq_len: sequence length to train on 
-		-rev_comp_prob: probability of reverse complementing
-		-jitter: max distance to shift the sequence
-		'''
-		self.seq_len = seq_len
-		self.peak_file = peak_file
-		self.genome = pyfaidx.Fasta(genome_fa, one_based_attributes=False, sequence_always_upper=True)
-		self.mode = mode
-		self._rev_comp_prob = rev_comp_prob
-		self._jitter = jitter
-		self.chrom_list = chrom_list
-		self.regions = self.load_regions()
-
-	def __len__(self):
-		return len(self.regions)
-
-	def load_regions(self):
-		'''
-		Loads a set of regions from a given input file
-		'''
-		chrom_set = set(self.chrom_list)
-		peak_regions = []
-		# for encid in os.listdir(self.data_dir):
-		#     curr_filename = os.path.join(self.data_dir, encid, "preprocessing/downloads/peaks.bed.gz")
-		#     if not os.path.exists(curr_filename):
-		#         continue
-		peak_data = pd.read_csv(self.peak_file, sep="\t", header=None)
-		peak_data = peak_data.loc[peak_data[0].isin(chrom_set)].reset_index(drop=True)
-		peak_data["true_start"] = peak_data[1] + peak_data[9] - self.seq_len // 2
-		peak_data["true_end"] = peak_data["true_start"] + self.seq_len
-		for reg in range(len(peak_data)):
-			peak_regions.append((peak_data.loc[reg, 0], peak_data.loc[reg, "true_start"], peak_data.loc[reg, "true_end"]))
-
-		return peak_regions
+try:
+    from tangermeme.io import extract_loci
+    from tangermeme.utils import PackedSequence
+except ImportError as exc:
+    raise ImportError(
+        "tangermeme>=1.6.0 (with PackedSequence support) is required for "
+        "fast packed sequence loading. Install with `pip install 'tangermeme>=1.6.0'`."
+    ) from exc
 
 
-
-	def _apply_jitter(self, start):
-		'''
-		Randomly shifts the sequence by a certain amount
-		'''
-		jitter = random.randint(-self._jitter, self._jitter)
-		start += jitter
-		return start
-
-	def __getitem__(self, idx):
-		chrom, start, end = self.regions[idx]
-		if self.mode == "train":
-			curr_len = end - start
-			start = max(0, self._apply_jitter(start))
-			end = start + curr_len
-
-		buffer = (self.seq_len - (end - start)) // 2
-		dna_seq = self.genome[chrom][start-buffer:start-buffer+self.seq_len].seq
-		seq = np.array(encode_sequence(dna_seq))
-		if self.mode == "train" and random.random() < self._rev_comp_prob:
-			seq = rev_comp(seq)
-		return torch.from_numpy(seq)
-
-class BedDataset(Dataset):
-	def __init__(self, peak_file, genome_fa, chrom_list, mode="train", seq_len=350, rev_comp_prob=0.5, jitter=50):
-		'''
-		Dataset class for bed (3 column) data type
-		Required parameters are:
-		-peak_file: file name of list of peaks/regions
-		-genome_fa: reference genome file
-		-chrom_list: list of chromosomes to consider
-		-mode: "train" or otherwise, decides whether reverse complementing and jittering are done
-		-seq_len: sequence length to train on 
-		-rev_comp_prob: probability of reverse complementing
-		-jitter: max distance to shift the sequence
-		'''
-		self.seq_len = seq_len
-		self.peak_file = peak_file
-		self.genome = pyfaidx.Fasta(genome_fa, one_based_attributes=False, sequence_always_upper=True)
-		self.mode = mode
-		self._rev_comp_prob = rev_comp_prob
-		self._jitter = jitter
-		self.chrom_list = chrom_list
-		self.regions = self.load_regions()
-
-	def __len__(self):
-		return len(self.regions)
-
-	def load_regions(self):
-		'''
-		Loads a set of regions from a given input file
-		'''
-
-		chrom_set = set(self.chrom_list)
-		# for encid in os.listdir(self.data_dir):
-		#     curr_filename = os.path.join(self.data_dir, encid, "preprocessing/downloads/peaks.bed.gz")
-		#     if not os.path.exists(curr_filename):
-		#         continue
-		peak_data = pd.read_csv(self.peak_file, sep="\t", header=None)
-		peak_data = peak_data.loc[peak_data[0].isin(chrom_set)].reset_index(drop=True)
-
-		return peak_data
+_ALPHABET = ("A", "C", "G", "T")
+# Map all standard IUPAC ambiguity codes to unknown token index 4 in PackedSequence.to_codes()
+_IGNORE_IUPAC = ["N", "R", "Y", "S", "W", "K", "M", "B", "D", "H", "V"]
+# Complement lookup table for codes: A(0)<->T(3), C(1)<->G(2), N(4)->N(4)
+_RC_LUT = torch.tensor([3, 2, 1, 0, 4], dtype=torch.long)
 
 
-
-	def _apply_jitter(self, start):
-		'''
-		Randomly shifts the sequence by a certain amount
-		'''
-		jitter = random.randint(-self._jitter, self._jitter)
-		start += jitter
-		return start
-
-	def __getitem__(self, idx):
-		chrom, start, end = self.regions.loc[idx, 0], self.regions.loc[idx, 1], self.regions.loc[idx, 2]
-		if self.mode == "train":
-			curr_len = end - start
-			start = max(0, self._apply_jitter(start))
-			end = start + curr_len
-
-		buffer = (self.seq_len - (end - start)) // 2
-		dna_seq = self.genome[chrom][start-buffer:start-buffer+self.seq_len].seq
-		seq = np.array(encode_sequence(dna_seq))
-		if self.mode == "train" and random.random() < self._rev_comp_prob:
-			seq = rev_comp(seq)
-		return torch.from_numpy(seq)
-
-class NarrowpeakDatasetWithRepeatMasking(Dataset):
-	def __init__(self, peak_file, genome_fa, chrom_list, mode="train", seq_len=350, rev_comp_prob=0.5, jitter=50, min_stretch=0):
-		'''
-		Dataset class for narrowpeak (10 column) data type with repeat masking
-		Required parameters are:
-		-peak_file: file name of list of peaks/regions
-		-genome_fa: reference genome file
-		-chrom_list: list of chromosomes to consider
-		-mode: "train" or otherwise, decides whether reverse complementing and jittering are done
-		-seq_len: sequence length to train on 
-		-rev_comp_prob: probability of reverse complementing
-		-jitter: max distance to shift the sequence
-		-min_stretch: minimum length of consecutive repeats above which to mask
-		'''
-		self.seq_len = seq_len
-		self.peak_file = peak_file
-		self.genome = pyfaidx.Fasta(genome_fa, one_based_attributes=False)
-		self.mode = mode
-		self._rev_comp_prob = rev_comp_prob
-		self._jitter = jitter
-		self.chrom_list = chrom_list
-		self.min_stretch = min_stretch
-		self.regions = self.load_regions()
-
-	def __len__(self):
-		return len(self.regions)
-
-	def load_regions(self):
-		'''
-		Loads a set of regions from a given input file
-		'''
-		chrom_set = set(self.chrom_list)
-		peak_regions = []
-		peak_data = pd.read_csv(self.peak_file, sep="\t", header=None)
-		peak_data = peak_data.loc[peak_data[0].isin(chrom_set)].reset_index(drop=True)
-		peak_data["true_start"] = peak_data[1] + peak_data[9] - self.seq_len // 2
-		peak_data["true_end"] = peak_data["true_start"] + self.seq_len
-		for reg in range(len(peak_data)):
-			peak_regions.append((peak_data.loc[reg, 0], peak_data.loc[reg, "true_start"], peak_data.loc[reg, "true_end"]))
-
-		return peak_regions
-
-	def _apply_jitter(self, start):
-		'''
-		Randomly shifts the sequence by a certain amount
-		'''
-		jitter = random.randint(-self._jitter, self._jitter)
-		start += jitter
-		return start
-	
-	def get_stretch_repeat_mask(self, dna_seq):
-		'''
-		Given a sequence, this function searches for repeat stretches
-		If it finds a consecutive stretch above a certain length, then it flags that stretch
-		Returns a binary mask of the sequence length
-		'''
-		raw_repeats = np.array([int(nuc.islower()) for nuc in dna_seq])
-		final_repeats = np.array([0] * len(raw_repeats))
-		padded = np.concatenate(([0], raw_repeats, [0]))           # shape (N+2,)
-		diff = np.diff(padded)                                     # shape (N+1,)
-
-		# '1' indicates stretch start, '-1' indicates end (exclusive)
-		starts = np.where(diff == 1)[0]
-		ends = np.where(diff == -1)[0]
-
-		for s, e in zip(starts, ends):
-			stretch_len = e - s
-			if stretch_len > self.min_stretch:
-				final_repeats[s:e] = 1
-
-		return list(final_repeats)
+def _read_regions_table(peak_file, chrom_list):
+    """Read BED/narrowPeak file and filter to chromosomes in chrom_list."""
+    chrom_set = {str(c) for c in chrom_list}
+    peak_data = pd.read_csv(peak_file, sep="\t", header=None, comment="#")
+    peak_data[0] = peak_data[0].astype(str)
+    peak_data = peak_data.loc[peak_data[0].isin(chrom_set)].reset_index(drop=True)
+    return peak_data
 
 
-	def __getitem__(self, idx):
-		'''
-		Given a particular index in the dataset, produces a training sample
-		The procedure includes: shifting the sequence (if necessary), taking the central 350bp, producing the repeat mask
-		Finally, we reverse complement if necessary
-		'''
-		chrom, start, end = self.regions[idx]
-		if self.mode == "train":
-			curr_len = end - start
-			start = max(0, self._apply_jitter(start))
-			end = start + curr_len
-
-		buffer = (self.seq_len - (end - start)) // 2
-		dna_seq = self.genome[chrom][start-buffer:start-buffer+self.seq_len].seq
-		if self.min_stretch == 0:
-			is_repeat = [int(nuc.islower()) for nuc in dna_seq] #Gets repeat annotation
-		else:
-			is_repeat = self.get_stretch_repeat_mask(dna_seq)
-		seq = np.array(encode_sequence(dna_seq.upper()))
-		if self.mode == "train" and random.random() < self._rev_comp_prob:
-			seq = rev_comp(seq)
-			is_repeat = is_repeat[::-1]
-		return torch.from_numpy(seq), torch.tensor(is_repeat)
+def _compute_midpoints(peak_data, is_narrowpeak):
+    """Compute center coordinate for each peak interval."""
+    starts = peak_data[1].astype(np.int64).to_numpy()
+    if is_narrowpeak:
+        summits = peak_data[9].astype(np.int64).to_numpy()
+        return starts + summits
+    ends = peak_data[2].astype(np.int64).to_numpy()
+    return starts + (ends - starts) // 2
 
 
-class BedDatasetWithRepeatMasking(Dataset):
-	def __init__(self, peak_file, genome_fa, chrom_list, mode="train", seq_len=350, rev_comp_prob=0.5, jitter=50, min_stretch=0):
-		'''
-		Dataset class for bed (3 column) data type with repeat masking
-		Required parameters are:
-		-peak_file: file name of list of peaks/regions
-		-genome_fa: reference genome file
-		-chrom_list: list of chromosomes to consider
-		-mode: "train" or otherwise, decides whether reverse complementing and jittering are done
-		-seq_len: sequence length to train on 
-		-rev_comp_prob: probability of reverse complementing
-		-jitter: max distance to shift the sequence
-		-min_stretch: minimum length of consecutive repeats above which to mask
-		'''
-		self.seq_len = seq_len
-		self.peak_file = peak_file
-		self.genome = pyfaidx.Fasta(genome_fa, one_based_attributes=False)
-		self.mode = mode
-		self._rev_comp_prob = rev_comp_prob
-		self._jitter = jitter
-		self.chrom_list = chrom_list
-		self.min_stretch = min_stretch
-		self.regions = self.load_regions()
+def _extract_repeat_bits(genome_fa, chroms, starts, width, chunk_size=16384):
+    """Extract lowercase repeat mask from a soft-masked FASTA, packed at 1 bit/base.
 
-	def __len__(self):
-		return len(self.regions)
+    Uses memory-mapped FASTA reads via the .fai index when possible, falling back
+    to pyfaidx slicing for compressed or non-mappable FASTA files.
+    """
+    n_loci = len(starts)
+    n_bytes = (width + 7) // 8
+    repeat_bits = np.empty((n_loci, n_bytes), dtype=np.uint8)
+    if n_loci == 0:
+        return repeat_bits
 
-	def load_regions(self):
-		'''
-		Loads a set of regions from a given input file
-		'''
-		chrom_set = set(self.chrom_list)
-		peak_data = pd.read_csv(self.peak_file, sep="\t", header=None)
-		peak_data = peak_data.loc[peak_data[0].isin(chrom_set)].reset_index(drop=True)
+    fasta = pyfaidx.Fasta(os.fspath(genome_fa), one_based_attributes=False)
+    try:
+        faidx = fasta.faidx
+        used_mmap = False
+        if not getattr(faidx, "_bgzf", False):
+            codes, unique_chroms = pd.factorize(np.asarray(chroms, dtype=object))
+            records = [faidx.index[str(name)] for name in unique_chroms]
+            offsets = np.array([r.offset for r in records], dtype=np.int64)[codes]
+            line_bases = np.array([r.lenc for r in records], dtype=np.int64)[codes]
+            line_bytes = np.array([r.lenb for r in records], dtype=np.int64)[codes]
 
-		return peak_data
+            if (
+                (starts >= 0).all()
+                and (offsets >= 0).all()
+                and (line_bases >= 1).all()
+                and (line_bytes >= line_bases).all()
+            ):
+                try:
+                    fasta_map = mmap.mmap(
+                        faidx.file.fileno(), 0, access=mmap.ACCESS_READ
+                    )
+                except (AttributeError, OSError, ValueError):
+                    fasta_map = None
 
-	def _apply_jitter(self, start):
-		'''
-		Randomly shifts the sequence by a certain amount
-		'''
-		jitter = random.randint(-self._jitter, self._jitter)
-		start += jitter
-		return start
-	
-	def get_stretch_repeat_mask(self, dna_seq):
-		'''
-		Given a sequence, this function searches for repeat stretches
-		If it finds a consecutive stretch above a certain length, then it flags that stretch
-		Returns a binary mask of the sequence length
-		'''
-		raw_repeats = np.array([int(nuc.islower()) for nuc in dna_seq])
-		final_repeats = np.array([0] * len(raw_repeats))
-		padded = np.concatenate(([0], raw_repeats, [0]))           # shape (N+2,)
-		diff = np.diff(padded)                                     # shape (N+1,)
+                if fasta_map is not None:
+                    try:
+                        fasta_buf = np.frombuffer(fasta_map, dtype=np.uint8)
+                        buf_len = len(fasta_buf)
+                        pos_offsets = np.arange(width, dtype=np.int64)[None, :]
+                        mmap_ok = True
+                        for c in range(0, n_loci, chunk_size):
+                            end_c = min(c + chunk_size, n_loci)
+                            s = starts[c:end_c, None]
+                            lenc = line_bases[c:end_c, None]
+                            lenb = line_bytes[c:end_c, None]
+                            off = offsets[c:end_c, None]
+                            b = s + pos_offsets
+                            pos = off + (b // lenc) * lenb + (b % lenc)
+                            if pos.max() >= buf_len:
+                                mmap_ok = False
+                                break
+                            raw = fasta_buf[pos]
+                            is_lower = (raw >= 97) & (raw <= 122)
+                            repeat_bits[c:end_c] = np.packbits(is_lower, axis=1)
+                        del fasta_buf
+                        used_mmap = mmap_ok
+                    finally:
+                        fasta_map.close()
 
-		# '1' indicates stretch start, '-1' indicates end (exclusive)
-		starts = np.where(diff == 1)[0]
-		ends = np.where(diff == -1)[0]
+        if not used_mmap:
+            for i in range(n_loci):
+                seq_str = fasta[str(chroms[i])][int(starts[i]) : int(starts[i]) + width].seq
+                raw = np.frombuffer(seq_str.encode("ascii"), dtype=np.uint8)
+                is_lower = (raw >= 97) & (raw <= 122)
+                repeat_bits[i] = np.packbits(is_lower)
+    finally:
+        fasta.close()
 
-		for s, e in zip(starts, ends):
-			stretch_len = e - s
-			if stretch_len > self.min_stretch:
-				final_repeats[s:e] = 1
-
-		return list(final_repeats)
+    return repeat_bits
 
 
-	def __getitem__(self, idx):
-		'''
-		Given a particular index in the dataset, produces a training sample
-		The procedure includes: shifting the sequence (if necessary), taking the central 350bp, producing the repeat mask
-		Finally, we reverse complement if necessary
-		'''
-		chrom, start, end = self.regions.loc[idx, 0], self.regions.loc[idx, 1], self.regions.loc[idx, 2]
-		if self.mode == "train":
-			curr_len = end - start
-			start = max(0, self._apply_jitter(start))
-			end = start + curr_len
+def _stretch_repeat_mask_1d(raw_repeats, min_stretch):
+    """Flag contiguous repeat stretches strictly longer than min_stretch."""
+    if min_stretch <= 0:
+        return raw_repeats
+    if int(raw_repeats.sum()) <= min_stretch:
+        return np.zeros_like(raw_repeats)
 
-		buffer = (self.seq_len - (end - start)) // 2
-		dna_seq = self.genome[chrom][start-buffer:start-buffer+self.seq_len].seq
-		if self.min_stretch == 0:
-			is_repeat = [int(nuc.islower()) for nuc in dna_seq] #Gets repeat annotation
-		else:
-			is_repeat = self.get_stretch_repeat_mask(dna_seq)
-		seq = np.array(encode_sequence(dna_seq.upper()))
-		if self.mode == "train" and random.random() < self._rev_comp_prob:
-			seq = rev_comp(seq)
-			is_repeat = is_repeat[::-1]
-		return torch.from_numpy(seq), torch.tensor(is_repeat)
+    final_repeats = np.zeros_like(raw_repeats)
+    padded = np.empty(len(raw_repeats) + 2, dtype=np.int8)
+    padded[0] = 0
+    padded[1:-1] = raw_repeats
+    padded[-1] = 0
+    diff = np.diff(padded)
+    starts = np.flatnonzero(diff == 1)
+    ends = np.flatnonzero(diff == -1)
+    for s, e in zip(starts, ends):
+        if (e - s) > min_stretch:
+            final_repeats[s:e] = 1
+    return final_repeats
+
+
+def _cache_subdir(
+    cache_dir,
+    peak_file,
+    genome_fa,
+    chrom_list,
+    seq_len,
+    max_jitter,
+    is_narrowpeak,
+    with_repeats,
+):
+    """Build a deterministic cache subdirectory keyed on input files and parameters."""
+    peak_abs = os.path.abspath(os.fspath(peak_file))
+    genome_abs = os.path.abspath(os.fspath(genome_fa))
+    peak_stat = os.stat(peak_abs)
+    genome_stat = os.stat(genome_abs)
+    payload = {
+        "peak_file": peak_abs,
+        "peak_size": peak_stat.st_size,
+        "peak_mtime_ns": peak_stat.st_mtime_ns,
+        "genome_fa": genome_abs,
+        "genome_size": genome_stat.st_size,
+        "genome_mtime_ns": genome_stat.st_mtime_ns,
+        "chrom_list": [str(c) for c in chrom_list],
+        "seq_len": int(seq_len),
+        "max_jitter": int(max_jitter),
+        "is_narrowpeak": bool(is_narrowpeak),
+        "with_repeats": bool(with_repeats),
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+    return os.path.join(cache_dir, f"packed_{digest}"), payload
+
+
+def _load_or_build_packed(
+    peak_file,
+    genome_fa,
+    chrom_list,
+    seq_len,
+    max_jitter,
+    is_narrowpeak,
+    with_repeats,
+    n_jobs=4,
+    cache_dir=None,
+    mmap_cache=True,
+    verbose=False,
+):
+    """Extract loci into a tangermeme PackedSequence (+ optional 1-bit repeat mask)."""
+    cache_path = None
+    cache_meta = None
+    if cache_dir is not None:
+        cache_path, cache_meta = _cache_subdir(
+            cache_dir,
+            peak_file,
+            genome_fa,
+            chrom_list,
+            seq_len,
+            max_jitter,
+            is_narrowpeak,
+            with_repeats,
+        )
+        meta_file = os.path.join(cache_path, "cache_meta.json")
+        seqs_dir = os.path.join(cache_path, "seqs")
+        rep_file = os.path.join(cache_path, "repeat_bits.npy")
+        if os.path.exists(meta_file) and os.path.exists(os.path.join(seqs_dir, "meta.json")):
+            if (not with_repeats) or os.path.exists(rep_file):
+                seqs = PackedSequence.load(seqs_dir, mmap=mmap_cache)
+                repeat_bits = (
+                    np.load(rep_file, mmap_mode="r" if mmap_cache else None)
+                    if with_repeats
+                    else None
+                )
+                return seqs, repeat_bits, None
+
+    peak_data = _read_regions_table(peak_file, chrom_list)
+    mids = _compute_midpoints(peak_data, is_narrowpeak=is_narrowpeak)
+    loci_df = pd.DataFrame(
+        {
+            "chrom": peak_data[0].to_numpy(),
+            "start": mids,
+            "end": mids,
+        }
+    )
+
+    seqs, kept_mask = extract_loci(
+        loci=loci_df,
+        sequences=genome_fa,
+        in_window=seq_len,
+        max_jitter=max_jitter,
+        summits=False,
+        alphabet=_ALPHABET,
+        ignore=_IGNORE_IUPAC,
+        return_mask=True,
+        return_packed=True,
+        n_jobs=n_jobs,
+        verbose=verbose,
+    )
+
+    kept_np = kept_mask.numpy()
+    repeat_bits = None
+    if with_repeats:
+        width = seq_len + 2 * max_jitter
+        kept_chroms = loci_df["chrom"].to_numpy()[kept_np]
+        kept_starts = mids[kept_np] - (seq_len // 2) - max_jitter
+        repeat_bits = _extract_repeat_bits(genome_fa, kept_chroms, kept_starts, width)
+
+    if cache_path is not None:
+        os.makedirs(cache_path, exist_ok=True)
+        seqs.save(os.path.join(cache_path, "seqs"))
+        if with_repeats:
+            rep_tmp = os.path.join(cache_path, f"repeat_bits.{os.getpid()}.tmp.npy")
+            np.save(rep_tmp, repeat_bits)
+            os.replace(rep_tmp, os.path.join(cache_path, "repeat_bits.npy"))
+        meta_tmp = os.path.join(cache_path, f"cache_meta.{os.getpid()}.tmp.json")
+        with open(meta_tmp, "w") as f:
+            json.dump(cache_meta, f, indent=2)
+        os.replace(meta_tmp, os.path.join(cache_path, "cache_meta.json"))
+        if mmap_cache:
+            seqs = PackedSequence.load(os.path.join(cache_path, "seqs"), mmap=True)
+            if with_repeats:
+                repeat_bits = np.load(
+                    os.path.join(cache_path, "repeat_bits.npy"), mmap_mode="r"
+                )
+
+    return seqs, repeat_bits, (peak_data, kept_np)
+
+
+class _PackedPeakDataset(Dataset):
+    """Base Dataset backed by tangermeme.utils.PackedSequence (2 bits/base)."""
+
+    def __init__(
+        self,
+        peak_file,
+        genome_fa,
+        chrom_list,
+        mode="train",
+        seq_len=350,
+        rev_comp_prob=0.5,
+        jitter=50,
+        min_stretch=0,
+        is_narrowpeak=False,
+        with_repeats=False,
+        n_jobs=4,
+        cache_dir=None,
+        mmap_cache=True,
+        verbose=False,
+    ):
+        self.seq_len = int(seq_len)
+        self.peak_file = peak_file
+        self.genome_fa = genome_fa
+        self.mode = mode
+        self._rev_comp_prob = float(rev_comp_prob)
+        self._jitter = int(jitter)
+        self._max_jitter = self._jitter if mode == "train" else 0
+        self._width = self.seq_len + 2 * self._max_jitter
+        self.chrom_list = list(chrom_list)
+        self.min_stretch = int(min_stretch)
+        self._with_repeats = bool(with_repeats)
+
+        self.seqs, self.repeat_bits, _ = _load_or_build_packed(
+            peak_file=peak_file,
+            genome_fa=genome_fa,
+            chrom_list=self.chrom_list,
+            seq_len=self.seq_len,
+            max_jitter=self._max_jitter,
+            is_narrowpeak=is_narrowpeak,
+            with_repeats=self._with_repeats,
+            n_jobs=n_jobs,
+            cache_dir=cache_dir,
+            mmap_cache=mmap_cache,
+            verbose=verbose,
+        )
+
+    def __len__(self):
+        return len(self.seqs)
+
+    def _decode_batch(self, indices):
+        batch_size = len(indices)
+        # Single vectorized Numba unpack for the entire batch
+        codes = self.seqs[indices].to_codes().to(torch.long)
+
+        if self.mode == "train" and self._max_jitter > 0:
+            offsets = torch.randint(0, 2 * self._max_jitter + 1, (batch_size,))
+            pos = offsets[:, None] + torch.arange(self.seq_len, dtype=torch.long)[None, :]
+            seqs = codes.gather(1, pos)
+        else:
+            pos = None
+            seqs = codes[:, : self.seq_len]
+
+        repeats = None
+        if self._with_repeats:
+            bits = np.asarray(self.repeat_bits[indices])
+            unpacked = np.unpackbits(bits, axis=1)[:, : self._width]
+            if pos is not None:
+                raw_rep = unpacked[np.arange(batch_size)[:, None], pos.numpy()]
+            else:
+                raw_rep = unpacked[:, : self.seq_len]
+
+            if self.min_stretch > 0:
+                rep_arr = np.zeros_like(raw_rep)
+                # Fast-path: only scan rows that can possibly contain a stretch > min_stretch
+                candidate_rows = np.flatnonzero(raw_rep.sum(axis=1) > self.min_stretch)
+                for r in candidate_rows:
+                    rep_arr[r] = _stretch_repeat_mask_1d(raw_rep[r], self.min_stretch)
+            else:
+                rep_arr = raw_rep.copy()
+
+            repeats = torch.from_numpy(rep_arr).to(torch.long)
+
+        if self.mode == "train" and self._rev_comp_prob > 0.0:
+            rc_mask = torch.rand(batch_size) < self._rev_comp_prob
+            if rc_mask.any():
+                seqs[rc_mask] = _RC_LUT[seqs[rc_mask]].flip(1)
+                if repeats is not None:
+                    repeats[rc_mask] = repeats[rc_mask].flip(1)
+
+        if self._with_repeats:
+            return seqs, repeats
+        return seqs
+
+    def __getitems__(self, indices):
+        if self._with_repeats:
+            seqs, repeats = self._decode_batch(indices)
+            return list(zip(seqs.unbind(0), repeats.unbind(0)))
+        seqs = self._decode_batch(indices)
+        return list(seqs.unbind(0))
+
+    def __getitem__(self, idx):
+        if self._with_repeats:
+            seqs, repeats = self._decode_batch([int(idx)])
+            return seqs[0], repeats[0]
+        seqs = self._decode_batch([int(idx)])
+        return seqs[0]
+
+
+class NarrowpeakDataset(_PackedPeakDataset):
+    """Dataset class for narrowPeak (10-column) data backed by tangermeme PackedSequence."""
+
+    def __init__(
+        self,
+        peak_file,
+        genome_fa,
+        chrom_list,
+        mode="train",
+        seq_len=350,
+        rev_comp_prob=0.5,
+        jitter=50,
+        n_jobs=4,
+        cache_dir=None,
+        mmap_cache=True,
+        verbose=False,
+    ):
+        super().__init__(
+            peak_file=peak_file,
+            genome_fa=genome_fa,
+            chrom_list=chrom_list,
+            mode=mode,
+            seq_len=seq_len,
+            rev_comp_prob=rev_comp_prob,
+            jitter=jitter,
+            min_stretch=0,
+            is_narrowpeak=True,
+            with_repeats=False,
+            n_jobs=n_jobs,
+            cache_dir=cache_dir,
+            mmap_cache=mmap_cache,
+            verbose=verbose,
+        )
+
+
+class BedDataset(_PackedPeakDataset):
+    """Dataset class for BED (3-column) data backed by tangermeme PackedSequence."""
+
+    def __init__(
+        self,
+        peak_file,
+        genome_fa,
+        chrom_list,
+        mode="train",
+        seq_len=350,
+        rev_comp_prob=0.5,
+        jitter=50,
+        n_jobs=4,
+        cache_dir=None,
+        mmap_cache=True,
+        verbose=False,
+    ):
+        super().__init__(
+            peak_file=peak_file,
+            genome_fa=genome_fa,
+            chrom_list=chrom_list,
+            mode=mode,
+            seq_len=seq_len,
+            rev_comp_prob=rev_comp_prob,
+            jitter=jitter,
+            min_stretch=0,
+            is_narrowpeak=False,
+            with_repeats=False,
+            n_jobs=n_jobs,
+            cache_dir=cache_dir,
+            mmap_cache=mmap_cache,
+            verbose=verbose,
+        )
+
+
+class NarrowpeakDatasetWithRepeatMasking(_PackedPeakDataset):
+    """narrowPeak Dataset with soft-masked repeat tracking backed by tangermeme PackedSequence."""
+
+    def __init__(
+        self,
+        peak_file,
+        genome_fa,
+        chrom_list,
+        mode="train",
+        seq_len=350,
+        rev_comp_prob=0.5,
+        jitter=50,
+        min_stretch=0,
+        n_jobs=4,
+        cache_dir=None,
+        mmap_cache=True,
+        verbose=False,
+    ):
+        super().__init__(
+            peak_file=peak_file,
+            genome_fa=genome_fa,
+            chrom_list=chrom_list,
+            mode=mode,
+            seq_len=seq_len,
+            rev_comp_prob=rev_comp_prob,
+            jitter=jitter,
+            min_stretch=min_stretch,
+            is_narrowpeak=True,
+            with_repeats=True,
+            n_jobs=n_jobs,
+            cache_dir=cache_dir,
+            mmap_cache=mmap_cache,
+            verbose=verbose,
+        )
+
+
+class BedDatasetWithRepeatMasking(_PackedPeakDataset):
+    """BED Dataset with soft-masked repeat tracking backed by tangermeme PackedSequence."""
+
+    def __init__(
+        self,
+        peak_file,
+        genome_fa,
+        chrom_list,
+        mode="train",
+        seq_len=350,
+        rev_comp_prob=0.5,
+        jitter=50,
+        min_stretch=0,
+        n_jobs=4,
+        cache_dir=None,
+        mmap_cache=True,
+        verbose=False,
+    ):
+        super().__init__(
+            peak_file=peak_file,
+            genome_fa=genome_fa,
+            chrom_list=chrom_list,
+            mode=mode,
+            seq_len=seq_len,
+            rev_comp_prob=rev_comp_prob,
+            jitter=jitter,
+            min_stretch=min_stretch,
+            is_narrowpeak=False,
+            with_repeats=True,
+            n_jobs=n_jobs,
+            cache_dir=cache_dir,
+            mmap_cache=mmap_cache,
+            verbose=verbose,
+        )
 
 
 class BedDatasetWithComponents(Dataset):
-	def __init__(self, peak_file, genome_fa, chrom_list, mode="train", seq_len=350, rev_comp_prob=0.5, jitter=50):
-		self.seq_len = seq_len
-		self.peak_file = peak_file
-		self.genome = pyfaidx.Fasta(genome_fa, one_based_attributes=False, sequence_always_upper=True)
-		self.mode = mode
-		self._rev_comp_prob = rev_comp_prob
-		self._jitter = jitter
-		self.chrom_list = chrom_list
-		self.regions = self.load_regions()
-		self.assignments, self.component_list = self.load_components()
+    """Component-grouped BED Dataset backed by tangermeme PackedSequence."""
 
-	def __len__(self):
-		return len(self.component_list)
+    def __init__(
+        self,
+        peak_file,
+        genome_fa,
+        chrom_list,
+        mode="train",
+        seq_len=350,
+        rev_comp_prob=0.5,
+        jitter=50,
+        n_jobs=4,
+        verbose=False,
+    ):
+        self.seq_len = int(seq_len)
+        self.peak_file = peak_file
+        self.mode = mode
+        self._rev_comp_prob = float(rev_comp_prob)
+        self._jitter = int(jitter)
+        self._max_jitter = self._jitter if mode == "train" else 0
+        self.chrom_list = list(chrom_list)
 
-	def load_regions(self):
-		chrom_set = set(self.chrom_list)
-		peak_data = pd.read_csv(self.peak_file, sep="\t", header=None)
-		peak_data = peak_data.loc[peak_data[0].isin(chrom_set)].reset_index(drop=True)
-		return peak_data
+        peak_data = _read_regions_table(peak_file, self.chrom_list)
+        mids = _compute_midpoints(peak_data, is_narrowpeak=False)
+        loci_df = pd.DataFrame(
+            {"chrom": peak_data[0].to_numpy(), "start": mids, "end": mids}
+        )
+        self.seqs, kept_mask = extract_loci(
+            loci=loci_df,
+            sequences=genome_fa,
+            in_window=self.seq_len,
+            max_jitter=self._max_jitter,
+            summits=False,
+            alphabet=_ALPHABET,
+            ignore=_IGNORE_IUPAC,
+            return_mask=True,
+            return_packed=True,
+            n_jobs=n_jobs,
+            verbose=verbose,
+        )
+        kept_df = peak_data.loc[kept_mask.numpy()].reset_index(drop=True)
+        component_col = kept_df.columns[-1]
+        self.assignments = {}
+        for seq_idx, comp in enumerate(kept_df[component_col].values):
+            self.assignments.setdefault(comp, []).append(seq_idx)
+        self.component_list = list(self.assignments.keys())
 
-	def load_components(self):
-		component_col = self.regions.columns[-1]
-		component_list = list(np.unique(self.regions[component_col].values))
-		assignments = {}
-		for reg in range(len(self.regions)):
-			chrom, start, end = self.regions.loc[reg, 0], self.regions.loc[reg, 1], self.regions.loc[reg, 2]
-			comp = self.regions.loc[reg, component_col]
-			assignments[comp] = assignments.get(comp, []) + [(chrom, start, end)]
+    def __len__(self):
+        return len(self.component_list)
 
-		return assignments, component_list
+    def _decode_indices(self, seq_indices):
+        batch_size = len(seq_indices)
+        codes = self.seqs[seq_indices].to_codes().to(torch.long)
+        if self.mode == "train" and self._max_jitter > 0:
+            offsets = torch.randint(0, 2 * self._max_jitter + 1, (batch_size,))
+            pos = offsets[:, None] + torch.arange(self.seq_len, dtype=torch.long)[None, :]
+            seqs = codes.gather(1, pos)
+        else:
+            seqs = codes[:, : self.seq_len]
 
-	def _apply_jitter(self, start):
-		jitter = random.randint(-self._jitter, self._jitter)
-		start += jitter
-		return start
+        if self.mode == "train" and self._rev_comp_prob > 0.0:
+            rc_mask = torch.rand(batch_size) < self._rev_comp_prob
+            if rc_mask.any():
+                seqs[rc_mask] = _RC_LUT[seqs[rc_mask]].flip(1)
+        return seqs
 
-	def __getitem__(self, idx):
-		super().__init__()
-		curr_component = self.component_list[idx]
-		seq_to_use = np.random.randint(len(self.assignments[curr_component]))
-		chrom, start, end = self.assignments[curr_component][seq_to_use]
-		if self.mode == "train":
-			curr_len = end - start
-			start = max(0, self._apply_jitter(start))
-			end = start + curr_len
+    def __getitems__(self, indices):
+        seq_indices = [
+            random.choice(self.assignments[self.component_list[int(i)]])
+            for i in indices
+        ]
+        return list(self._decode_indices(seq_indices).unbind(0))
 
-		buffer = (self.seq_len - (end - start)) // 2
-		dna_seq = self.genome[chrom][start-buffer:start-buffer+self.seq_len].seq
-		seq = np.array(encode_sequence(dna_seq.upper()))
-		if self.mode == "train" and random.random() < self._rev_comp_prob:
-			seq = rev_comp(seq)
-		return torch.from_numpy(seq)
+    def __getitem__(self, idx):
+        comp = self.component_list[int(idx)]
+        seq_idx = random.choice(self.assignments[comp])
+        return self._decode_indices([seq_idx])[0]

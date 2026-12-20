@@ -7,7 +7,7 @@ from ..dataloader.data_generator_peaks import NarrowpeakDataset, BedDataset
 import torch.nn.functional as F
 import numpy as np
 import argparse
-from ..modeling.utils import load_model
+from ..modeling.utils import clean_state_dict, load_model, resolve_amp_settings
 import yaml
 from tqdm import tqdm
 import torch._dynamo
@@ -29,7 +29,7 @@ def parse_args():
 	return args
 
 
-def predict_probs(model, dataloader, num_real_tokens, out_dir, device, optimizer=None):
+def predict_probs(model, dataloader, num_real_tokens, out_dir, device, optimizer=None, amp_enabled=False, amp_dtype=torch.float32):
 	'''
 	This function takes in a model and dataloader and predicts masked probabilities to use for Modisco from that data
 	Each probability is normalized by dividing by the average predicted probability for that nucleotide across the sequence
@@ -54,9 +54,9 @@ def predict_probs(model, dataloader, num_real_tokens, out_dir, device, optimizer
 			mask_token_id = num_real_tokens + 1
 			
 			masked_seqs[:, pos] = mask_token_id  # Mask the nucleotide at position `pos`
-			with torch.no_grad():
+			with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
 				logits = model(masked_seqs, None)
-				probs = F.softmax(logits, dim=-1).to(dtype=torch.float32).permute(0,2,1)
+				probs = F.softmax(logits.float(), dim=-1).permute(0,2,1)
 				probs_norm = probs.cpu()
 			
 			masked_probs.append(probs_norm[:, :, pos])  # Extract the probability for the masked position
@@ -99,8 +99,6 @@ def predict_probs(model, dataloader, num_real_tokens, out_dir, device, optimizer
 	np.savez_compressed(seqs_path, seqs)
 	
 
-def main():
-	args = parse_args
 def main():
 	script_args = parse_args()
 	model_dir = script_args.model_dir
@@ -147,17 +145,14 @@ def main():
 	model = RegulatoryLM(embedder, encoder, decoder, **model_kwargs)
 
 	float_dtype = FLOAT_DTYPES[args["float_dtype"]]
-	if device == torch.device("cuda"):
-		model = model.to(device, dtype=float_dtype)
+	amp_enabled, amp_dtype, _, model_dtype = resolve_amp_settings(float_dtype, device)
+	model = model.to(device=device, dtype=model_dtype)
 
-	model_info = torch.load(checkpoint_path)
-	if list(model_info["model_state"].keys())[0][:7] == "module.":
-		print("here")
-		model_info["model_state"] = {x[7:]:model_info["model_state"][x] for x in model_info["model_state"]}
-	else:
+	model_info = torch.load(checkpoint_path, map_location=device)
+	model.load_state_dict(clean_state_dict(model_info["model_state"]))
+	if device.type == "cuda":
 		model = torch.compile(model)
-	model.load_state_dict(model_info["model_state"])
-	predict_probs(model, test_loader, args["num_real_tokens"], output_dir, device, optimizer=None)
+	predict_probs(model, test_loader, args["num_real_tokens"], output_dir, device, optimizer=None, amp_enabled=amp_enabled, amp_dtype=amp_dtype)
 
 if __name__ == "__main__":
 	main()

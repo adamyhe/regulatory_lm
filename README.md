@@ -11,9 +11,18 @@ To train an ARSENAL model, you will need a config yml file. Examples can be foun
 
 You can view the modeling options in src/regulatory_lm/modeling/model.py, and an exhaustive list of the parameters used in the relevant training script. 
 
-To train an ARSENAL model, navigate to the src/ folder and run the following command:
+To train an ARSENAL model on a single GPU, navigate to the `src/` folder and run the following command:
 
 `python -m regulatory_lm.modeling.train_peaks_with_repeat_suppression_and_fourier_loss [PATH_TO_CONFIG]`
+
+To train across multiple GPUs with DistributedDataParallel (DDP), launch with `torchrun`:
+
+`torchrun --standalone --nproc_per_node=[NUM_GPUS] -m regulatory_lm.modeling.train_peaks_with_repeat_suppression_and_fourier_loss [PATH_TO_CONFIG]`
+
+Key training features configured via the YAML file (see `src/regulatory_lm/config/train_peaks.yml`):
+- **Mixed precision (AMP):** Setting `float_dtype: bfloat16` (or `float16`) uses `torch.amp.autocast` (with `GradScaler` for `float16`) while keeping master weights and Adam/AdamW optimizer states in `float32`.
+- **Fast packed I/O:** Sequences are loaded once into memory via `tangermeme.io.extract_loci(..., return_packed=True)` (`PackedSequence`, 2 bits/bp) with 1-bit packed repeat masks. Set `packed_cache_dir` to persist and memory-map (`mmap`) the packed dataset across runs and DDP ranks.
+- **Weights & Biases:** Set `wandb.enabled: true` (and `wandb.project`, etc.) in the config YAML to log step-level and all-reduced epoch-level metrics from rank 0.
 
 Note that this script implements the Fourier attribution loss described in the paper's addendum. To disable this loss as is done in the paper's main text, simply set the loss weight to 0 in the config file. This is done by default. 
  

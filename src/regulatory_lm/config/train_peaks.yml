@@ -56,8 +56,12 @@ test_chrom_list: [
         "chr22"
     ] #train/test/validation chromosomes
 
-float_dtype: float32 #not used with Fourier loss
+float_dtype: bfloat16 # AMP autocast dtype ("bfloat16", "float16", "float32", or "float64"); master weights & optimizer stay float32 for bf16/fp16
 num_real_tokens: 4
+num_workers: 4 # DataLoader worker processes per rank
+n_jobs: 4 # Threads for tangermeme.io.extract_loci packed FASTA loading
+packed_cache_dir: null # Optional directory to cache tangermeme PackedSequence + repeat masks (mmap-shared across DDP ranks)
+compile: true # Whether to wrap the model with torch.compile on CUDA
 optimizer: adamw
 optimizer_params:
   lr: 1.e-4
@@ -65,3 +69,11 @@ optimizer_params:
 encoder_kwargs:
   dim_feedforward: 3072 #Feed forward dimension of transformer
   norm_first: false #Whether transformer is "norm first" or "norm last"
+wandb:
+  enabled: false # Set to true to enable Weights & Biases logging (rank 0 only)
+  project: regulatory_lm
+  entity: null
+  name: null # Defaults to run_dir basename when null
+  tags: []
+  mode: online # "online", "offline", or "disabled"
+  log_every_n_steps: 50 # Batch-level logging cadence (0 to log epochs only)

@@ -16,7 +16,7 @@ class FourierAttributionLoss(torch.nn.Module):
         self.smoothing_factor = smoothing_factor
         self.device = device
         self.softmax = nn.Softmax(dim=-1)
-        self.weights = self.calc_weights()
+        self.register_buffer("weights", self.calc_weights())
         self.num_real_tokens = num_real_tokens
 
     def calc_weights(self):
@@ -38,7 +38,7 @@ class FourierAttributionLoss(torch.nn.Module):
                 
             weights.append(curr_weight)
 
-        return torch.tensor(weights).to(self.device)
+        return torch.tensor(weights, dtype=torch.float32, device=self.device)
 
     def forward(self, logits, seqs):
         '''
@@ -48,14 +48,17 @@ class FourierAttributionLoss(torch.nn.Module):
         3. Divide by the L1 norm and apply the weights (ensuring each row sums to at most 1)
         4. Sum, subtract from 1, and finally take the mean
         '''
-        probs = self.softmax(logits)
-        n_mask = (seqs >= 0) & (seqs < self.num_real_tokens) #To handle N cases
-        probs = probs.gather(dim=-1, index=seqs.clamp(0, self.num_real_tokens-1).unsqueeze(-1)).squeeze(-1) * n_mask
-        fft_vals = torch.abs(torch.fft.rfft(probs))[:,1:]
-        fft_vals = fft_vals / (1e-8 + torch.norm(fft_vals, p=1, dim=-1)).unsqueeze(-1)
-        weighted_fft_vals = fft_vals * self.weights
-        samplewise_fft_loss = 1 - weighted_fft_vals.sum(-1)
-        return samplewise_fft_loss.mean()
+        # Cast to float32 before softmax/rfft because cuFFT does not support bfloat16
+        # (or non-power-of-2 float16) and FFT normalization needs fp32 precision.
+        with torch.amp.autocast(device_type=logits.device.type, enabled=False):
+            probs = self.softmax(logits.float())
+            n_mask = (seqs >= 0) & (seqs < self.num_real_tokens) #To handle N cases
+            probs = probs.gather(dim=-1, index=seqs.clamp(0, self.num_real_tokens-1).unsqueeze(-1)).squeeze(-1) * n_mask
+            fft_vals = torch.abs(torch.fft.rfft(probs))[:,1:]
+            fft_vals = fft_vals / (1e-8 + torch.norm(fft_vals, p=1, dim=-1)).unsqueeze(-1)
+            weighted_fft_vals = fft_vals * self.weights.to(probs.device)
+            samplewise_fft_loss = 1 - weighted_fft_vals.sum(-1)
+            return samplewise_fft_loss.mean()
 
 
 class FourierAttributionLossSmoothed(torch.nn.Module):
@@ -70,10 +73,11 @@ class FourierAttributionLossSmoothed(torch.nn.Module):
         self.smoothing_factor = smoothing_factor
         self.device = device
         self.softmax = nn.Softmax(dim=-1)
-        self.weights = self.calc_weights()
+        self.register_buffer("weights", self.calc_weights())
         self.num_real_tokens = num_real_tokens
         self.smooth_sigma = smooth_sigma
-        self.kernel, self.final_sigma = self.create_smoothing_kernel()
+        kernel, self.final_sigma = self.create_smoothing_kernel()
+        self.register_buffer("kernel", kernel)
         
     def create_smoothing_kernel(self):
         # Generate the kernel
@@ -84,7 +88,7 @@ class FourierAttributionLossSmoothed(torch.nn.Module):
         base = np.zeros(1 + (2 * sigma))
         base[sigma] = 1  # Center of window is 1 everywhere else is 0
         kernel = scipy.ndimage.gaussian_filter(base, sigma=sigma, truncate=truncate)
-        kernel = torch.tensor(kernel, device=self.device)
+        kernel = torch.tensor(kernel, dtype=torch.float32, device=self.device)
         return kernel, sigma
        
         
@@ -104,7 +108,7 @@ class FourierAttributionLossSmoothed(torch.nn.Module):
         # Expand the input and kernel to 3D, with channels of 1
         # Also make the kernel float-type, as the input is going to be of type float
         input_tensor = torch.unsqueeze(input_tensor, dim=1)
-        kernel = torch.unsqueeze(torch.unsqueeze(self.kernel, dim=0), dim=1).float()
+        kernel = torch.unsqueeze(torch.unsqueeze(self.kernel.to(input_tensor.device), dim=0), dim=1).float()
 
         smoothed = torch.nn.functional.conv1d(
             input_tensor, kernel, padding=self.final_sigma
@@ -132,7 +136,7 @@ class FourierAttributionLossSmoothed(torch.nn.Module):
                 
             weights.append(curr_weight)
 
-        return torch.tensor(weights).to(self.device)
+        return torch.tensor(weights, dtype=torch.float32, device=self.device)
 
     def forward(self, logits, seqs):
         '''
@@ -142,15 +146,16 @@ class FourierAttributionLossSmoothed(torch.nn.Module):
         3. Divide by the L1 norm and apply the weights (ensuring each row sums to at most 1)
         4. Sum, subtract from 1, and finally take the mean
         '''
-        probs = self.softmax(logits)
-        n_mask = (seqs >= 0) & (seqs < self.num_real_tokens) #To handle N cases
-        probs = probs.gather(dim=-1, index=seqs.clamp(0, self.num_real_tokens-1).unsqueeze(-1)).squeeze(-1) * n_mask
-        probs = self.smooth_tensor_1d(probs)
-        fft_vals = torch.abs(torch.fft.rfft(probs))[:,1:]
-        fft_vals = fft_vals / (1e-8 + torch.norm(fft_vals, p=1, dim=-1)).unsqueeze(-1)
-        weighted_fft_vals = fft_vals * self.weights
-        samplewise_fft_loss = 1 - weighted_fft_vals.sum(-1)
-        return samplewise_fft_loss.mean()
+        with torch.amp.autocast(device_type=logits.device.type, enabled=False):
+            probs = self.softmax(logits.float())
+            n_mask = (seqs >= 0) & (seqs < self.num_real_tokens) #To handle N cases
+            probs = probs.gather(dim=-1, index=seqs.clamp(0, self.num_real_tokens-1).unsqueeze(-1)).squeeze(-1) * n_mask
+            probs = self.smooth_tensor_1d(probs)
+            fft_vals = torch.abs(torch.fft.rfft(probs))[:,1:]
+            fft_vals = fft_vals / (1e-8 + torch.norm(fft_vals, p=1, dim=-1)).unsqueeze(-1)
+            weighted_fft_vals = fft_vals * self.weights.to(probs.device)
+            samplewise_fft_loss = 1 - weighted_fft_vals.sum(-1)
+            return samplewise_fft_loss.mean()
 
 
 class HighLikelihoodLoss(torch.nn.Module):
@@ -170,7 +175,7 @@ class HighLikelihoodLoss(torch.nn.Module):
         Calculates the sums of likelihoods in specified windows along the sequence
         Applies a penalty if the sum is 
         '''
-        probs = self.softmax(logits)
+        probs = self.softmax(logits.float())
         n_mask = (seqs >= 0) & (seqs < self.num_real_tokens) #To handle N cases
         probs = probs.gather(dim=-1, index=seqs.clamp(0, self.num_real_tokens-1).unsqueeze(-1)).squeeze(-1) * n_mask
         probs_window_mean = probs.unfold(-1, self.window_size, self.stride).mean(-1)
