@@ -86,8 +86,10 @@ def _extract_nibble_packed(
 ):
     """Single-pass FASTA extraction into 4-bit soft-mask-aware nibble bytes.
 
-    Uses memory-mapped .fai byte-offset reads when possible (optionally parallelized
-    across chunks with threads), falling back to pyfaidx for compressed FASTA files.
+    Reads each needed chromosome's byte span once sequentially into RAM via the
+    .fai index (avoiding random mmap page faults on network/Lustre filesystems),
+    then gathers and nibble-packs all loci on that chromosome in RAM. Falls back
+    to pyfaidx slicing for bgzipped or non-standard FASTA files.
     """
     n_loci = len(starts)
     packed = np.empty((n_loci, (width + 1) // 2), dtype=np.uint8)
@@ -97,64 +99,73 @@ def _extract_nibble_packed(
     fasta = pyfaidx.Fasta(os.fspath(genome_fa), one_based_attributes=False)
     try:
         faidx = fasta.faidx
-        used_mmap = False
-        if not getattr(faidx, "_bgzf", False):
+        used_fast = False
+        if not getattr(faidx, "_bgzf", False) and (starts >= 0).all():
             codes, unique_chroms = pd.factorize(np.asarray(chroms, dtype=object))
-            records = [faidx.index[str(name)] for name in unique_chroms]
-            offsets = np.array([r.offset for r in records], dtype=np.int64)[codes]
-            line_bases = np.array([r.lenc for r in records], dtype=np.int64)[codes]
-            line_bytes = np.array([r.lenb for r in records], dtype=np.int64)[codes]
+            pos_offsets = np.arange(width, dtype=np.int64)[None, :]
+            workers = (
+                max(1, int(n_jobs)) if n_jobs != -1 else (os.cpu_count() or 1)
+            )
+            file_size = os.path.getsize(os.fspath(genome_fa))
 
-            if (
-                (starts >= 0).all()
-                and (offsets >= 0).all()
-                and (line_bases >= 1).all()
-                and (line_bytes >= line_bases).all()
-            ):
-                try:
-                    fasta_map = mmap.mmap(
-                        faidx.file.fileno(), 0, access=mmap.ACCESS_READ
-                    )
-                except (AttributeError, OSError, ValueError):
-                    fasta_map = None
+            with open(os.fspath(genome_fa), "rb") as fh:
+                fast_ok = True
+                for chrom_code, chrom_name in enumerate(unique_chroms):
+                    r = faidx.index[str(chrom_name)]
+                    if r.offset < 0 or r.lenc < 1 or r.lenb < r.lenc:
+                        fast_ok = False
+                        break
 
-                if fasta_map is not None:
-                    try:
-                        fasta_buf = np.frombuffer(fasta_map, dtype=np.uint8)
-                        buf_len = len(fasta_buf)
-                        pos_offsets = np.arange(width, dtype=np.int64)[None, :]
-                        ranges = [
-                            (c, min(c + chunk_size, n_loci))
-                            for c in range(0, n_loci, chunk_size)
-                        ]
+                    locus_idx = np.flatnonzero(codes == chrom_code)
+                    if len(locus_idx) == 0:
+                        continue
+                    c_starts = starts[locus_idx]
+                    min_base = int(c_starts.min())
+                    max_base = int(c_starts.max()) + width - 1
+                    start_byte = (min_base // r.lenc) * r.lenb + (min_base % r.lenc)
+                    end_byte = (max_base // r.lenc) * r.lenb + (max_base % r.lenc) + 1
+                    abs_start = r.offset + start_byte
+                    n_read = end_byte - start_byte
+                    if abs_start + n_read > file_size:
+                        fast_ok = False
+                        break
 
-                        def _process_chunk(bounds):
-                            c0, c1 = bounds
-                            s = starts[c0:c1, None]
-                            lenc = line_bases[c0:c1, None]
-                            lenb = line_bytes[c0:c1, None]
-                            off = offsets[c0:c1, None]
-                            b = s + pos_offsets
-                            pos = off + (b // lenc) * lenb + (b % lenc)
-                            if pos.max() >= buf_len:
-                                return False
-                            raw = fasta_buf[pos]
-                            nibbles = _ASCII_TO_NIBBLE[raw]
-                            packed[c0:c1] = pack_nibbles_np(nibbles)
-                            return True
+                    fh.seek(abs_start)
+                    chrom_buf = np.frombuffer(fh.read(n_read), dtype=np.uint8)
+                    if len(chrom_buf) < n_read:
+                        fast_ok = False
+                        break
 
-                        workers = max(1, int(n_jobs)) if n_jobs != -1 else (os.cpu_count() or 1)
-                        if workers > 1 and len(ranges) > 1:
-                            with ThreadPoolExecutor(max_workers=min(workers, len(ranges))) as pool:
-                                results = list(pool.map(_process_chunk, ranges))
-                            used_mmap = all(results)
-                        else:
-                            used_mmap = all(_process_chunk(r) for r in ranges)
-                        del fasta_buf
-                    finally:
-                        fasta_map.close()
+                    ranges = [
+                        (c, min(c + chunk_size, len(locus_idx)))
+                        for c in range(0, len(locus_idx), chunk_size)
+                    ]
 
-        if not used_mmap:
+                    def _pack_chunk(bounds):
+                        c0, c1 = bounds
+                        idx_sub = locus_idx[c0:c1]
+                        b = c_starts[c0:c1, None] + pos_offsets
+                        rel_pos = (
+                            (b // r.lenc) * r.lenb + (b % r.lenc) - start_byte
+                        )
+                        raw = chrom_buf[rel_pos]
+                        nibbles = _ASCII_TO_NIBBLE[raw]
+                        packed[idx_sub] = pack_nibbles_np(nibbles)
+
+                    if workers > 1 and len(ranges) > 1:
+                        with ThreadPoolExecutor(
+                            max_workers=min(workers, len(ranges))
+                        ) as pool:
+                            list(pool.map(_pack_chunk, ranges))
+                    else:
+                        for rng in ranges:
+                            _pack_chunk(rng)
+
+                    del chrom_buf
+
+                used_fast = fast_ok
+
+        if not used_fast:
             for i in range(n_loci):
                 seq_str = fasta[str(chroms[i])][int(starts[i]) : int(starts[i]) + width].seq
                 raw = np.frombuffer(seq_str.encode("ascii"), dtype=np.uint8)
