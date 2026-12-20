@@ -14,7 +14,7 @@ From: pytorch/pytorch:2.14.1-cuda12.6-cudnn9-devel
 %post
     set -eu
 
-    pip install --no-cache-dir \
+    python3 -m pip install --no-cache-dir --break-system-packages \
         numpy \
         scipy \
         pandas \
@@ -32,8 +32,8 @@ From: pytorch/pytorch:2.14.1-cuda12.6-cudnn9-devel
         cython
 
     # Build source-only genomics helpers (pyBigWig falls back to local-only mode if libcurl headers are absent)
-    pip install --no-cache-dir ncls || true
-    pip install --no-cache-dir pyBigWig || CFLAGS="-DNOCURL" pip install --no-cache-dir pyBigWig || true
+    python3 -m pip install --no-cache-dir --break-system-packages ncls || true
+    python3 -m pip install --no-cache-dir --break-system-packages pyBigWig || CFLAGS="-DNOCURL" python3 -m pip install --no-cache-dir --break-system-packages pyBigWig || true
 
 %runscript
-    exec python "$@"
+    exec python3 "$@"
