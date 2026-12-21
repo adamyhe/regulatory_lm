@@ -157,6 +157,19 @@ def is_main_process(rank):
     return rank == 0
 
 
+def configure_matmul_precision(matmul_precision="highest"):
+    """Configure PyTorch float32 matmul precision ('highest'=IEEE fp32, 'high'=TF32, 'medium'=bf16)."""
+    if matmul_precision not in ("highest", "high", "medium"):
+        raise ValueError(
+            f"Unsupported matmul_precision={matmul_precision!r}; "
+            "expected 'highest', 'high' (TF32), or 'medium'."
+        )
+    torch.set_float32_matmul_precision(matmul_precision)
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = matmul_precision != "highest"
+    return matmul_precision
+
+
 def resolve_amp_settings(float_dtype, device, use_amp=True):
     """Resolve AMP autocasting vs pure-dtype settings.
 

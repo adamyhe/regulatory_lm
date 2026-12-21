@@ -28,6 +28,7 @@ from .model import (
 from .utils import (
     clean_state_dict,
     cleanup_distributed,
+    configure_matmul_precision,
     create_grad_scaler,
     find_latest_checkpoint,
     init_wandb,
@@ -196,7 +197,8 @@ def train_model(
         print(f"Parameter count: {param_count}")
         print(
             f"Device: {device} | DDP: {is_distributed} (world_size={world_size}) | "
-            f"AMP: {amp_enabled} (compute={amp_dtype}, weights={model_dtype}, scaler={use_scaler})"
+            f"AMP: {amp_enabled} (compute={amp_dtype}, weights={model_dtype}, "
+            f"scaler={use_scaler}, matmul={torch.get_float32_matmul_precision()})"
         )
 
     # Keep model weights in float32 for bfloat16/float16 AMP so AdamW master weights
@@ -542,6 +544,9 @@ def main():
         optimizer_cls = OPTIMIZERS[args["optimizer"]]
         float_dtype = FLOAT_DTYPES[args["float_dtype"]]
         use_amp = bool(args.get("use_amp", True))
+        matmul_precision = configure_matmul_precision(
+            args.get("matmul_precision", "highest")
+        )
         amp_enabled, amp_dtype, use_scaler, model_dtype = resolve_amp_settings(
             float_dtype, device, use_amp=use_amp
         )
@@ -560,6 +565,7 @@ def main():
                 "amp_dtype": str(amp_dtype),
                 "model_weight_dtype": str(model_dtype),
                 "use_grad_scaler": use_scaler,
+                "matmul_precision": matmul_precision,
                 "param_count": sum(p.numel() for p in model.parameters()),
                 "run_dir": run_dir,
                 "script": "train_peaks_with_repeat_suppression",

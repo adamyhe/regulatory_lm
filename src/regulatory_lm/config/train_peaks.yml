@@ -58,6 +58,7 @@ test_chrom_list: [
 
 float_dtype: bfloat16 # AMP autocast dtype ("bfloat16", "float16", "float32", or "float64"); master weights & optimizer stay float32 for bf16/fp16
 use_amp: true # Use torch.amp.autocast for bfloat16/float16 (set false only to reproduce legacy pure-bf16 casting)
+matmul_precision: highest # Float32 matmul precision ("highest"=IEEE fp32, "high"=TF32, "medium"=bf16)
 save_every_n_epochs: 1 # Checkpoint cadence in epochs (last.pt and best.pt are always saved atomically)
 resume: false # Set true to use output_dir directly and auto-resume from last.pt (for preemptible/requeueable SLURM jobs)
 num_real_tokens: 4
