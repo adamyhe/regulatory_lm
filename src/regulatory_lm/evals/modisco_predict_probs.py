@@ -7,7 +7,7 @@ from ..dataloader.data_generator_peaks import NarrowpeakDataset, BedDataset
 import torch.nn.functional as F
 import numpy as np
 import argparse
-from ..modeling.utils import clean_state_dict, load_model, resolve_amp_settings
+from ..modeling.utils import clean_state_dict, configure_matmul_precision, load_model, resolve_amp_settings
 import yaml
 from tqdm import tqdm
 import torch._dynamo
@@ -20,7 +20,7 @@ def parse_args():
 	parser = argparse.ArgumentParser(description="Predicts probabilities for modisco given a model and set of peaks")
 	parser.add_argument("--peak_file", type=str, help="List of regions to predict on")
 	parser.add_argument("--model_dir", type=str, help="Model directory")
-	parser.add_argument("--checkpoint", type=int, help="Model checkpoint")
+	parser.add_argument("--checkpoint", type=str, help="Model checkpoint number (e.g. 149) or 'best'/'last'")
 	parser.add_argument("--genome_fa", type=str, help="Genome Fasta")
 	parser.add_argument("--out_dir", type=str, help="Output directory")
 	parser.add_argument("--data_format", type=str, help="Format of peak file", choices=["bed", "narrowpeak"], default="narrowpeak")
@@ -114,7 +114,10 @@ def main():
 	decoder_kwargs = args.get("decoder_kwargs", {})
 	model_kwargs = args.get("model_kwargs", {})
 
-	checkpoint_path = os.path.join(model_dir, f"checkpoint_{checkpoint}.pt")
+	if checkpoint in ("best", "last"):
+		checkpoint_path = os.path.join(model_dir, f"{checkpoint}.pt")
+	else:
+		checkpoint_path = os.path.join(model_dir, f"checkpoint_{checkpoint}.pt")
 
 	device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
 	FLOAT_DTYPES = {
@@ -131,7 +134,7 @@ def main():
 	elif script_args.data_format == "bed":
 		print("Data type: bed")
 		test_dataset = BedDataset(script_args.peak_file, script_args.genome_fa, chrom_list, mode="test")
-	test_loader = DataLoader(test_dataset, batch_size=script_args.batch_size, shuffle=False, pin_memory=True, num_workers=1)
+	test_loader = DataLoader(test_dataset, batch_size=script_args.batch_size, shuffle=False, pin_memory=True, num_workers=4)
 	
 	embedder = MODULES[args["embedder"]](
 		args["embedding_size"], vocab_size=args["num_real_tokens"] + 2, masking=True, **embedder_kwargs
@@ -145,10 +148,13 @@ def main():
 	model = RegulatoryLM(embedder, encoder, decoder, **model_kwargs)
 
 	float_dtype = FLOAT_DTYPES[args["float_dtype"]]
-	amp_enabled, amp_dtype, _, model_dtype = resolve_amp_settings(float_dtype, device)
+	configure_matmul_precision(args.get("matmul_precision", "highest"))
+	amp_enabled, amp_dtype, _, model_dtype = resolve_amp_settings(
+		float_dtype, device, use_amp=bool(args.get("use_amp", True))
+	)
 	model = model.to(device=device, dtype=model_dtype)
 
-	model_info = torch.load(checkpoint_path, map_location=device)
+	model_info = torch.load(checkpoint_path, map_location=device, weights_only=False)
 	model.load_state_dict(clean_state_dict(model_info["model_state"]))
 	if device.type == "cuda":
 		model = torch.compile(model)
